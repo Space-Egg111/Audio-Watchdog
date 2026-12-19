@@ -6,7 +6,8 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=['winrt.windows.media.control', 'winrt.windows.foundation.collections'],
+    hiddenimports=['winrt.windows.media.control', 'winrt.windows.foundation', 'winrt.windows.foundation.collections'],
+
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

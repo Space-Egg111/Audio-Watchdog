@@ -3,3 +3,6 @@ pillow
 pystray
 pycaw
 winrt-windows.media.control
+winrt-windows.foundation
+winrt-windows.foundation.collections
+
