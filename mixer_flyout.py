@@ -1,11 +1,12 @@
 import ctypes
 from ctypes import wintypes
 import threading
+import time
 import customtkinter as ctk
 import comtypes
 from PIL import Image
 from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-from pycaw.constants import AudioSessionState
+from pycaw.constants import AudioSessionState, EDataFlow, ERole
 
 import ui_theme as T
 
@@ -500,18 +501,32 @@ def disable_window_backdrop(window):
         pass
 
 
+def _get_default_playback_id(enumerator=None):
+    """Return the endpoint ID string for the current default playback device, or None."""
+    try:
+        enum = enumerator if enumerator is not None else AudioUtilities.GetDeviceEnumerator()
+        dev = enum.GetDefaultAudioEndpoint(
+            EDataFlow.eRender.value,
+            ERole.eMultimedia.value,
+        )
+        return dev.GetId() if dev else None
+    except Exception:
+        return None
+
+
 def _get_master_endpoint():
-    """Return (volume_interface, device_name) for the default playback device."""
+    """Return (volume_interface, device_name, device_id) for the default playback device."""
     try:
         speakers = AudioUtilities.GetSpeakers()
         if not speakers:
-            return None, "Master Volume"
+            return None, "Master Volume", None
 
         name = getattr(speakers, "FriendlyName", None) or "Master Volume"
+        dev_id = getattr(speakers, "id", None)
 
         vol_iface = getattr(speakers, "EndpointVolume", None)
         if vol_iface is not None:
-            return vol_iface, name
+            return vol_iface, name, dev_id
 
         dev = getattr(speakers, "_dev", speakers)
         interface = dev.Activate(
@@ -520,10 +535,10 @@ def _get_master_endpoint():
             None,
         )
         vol_iface = interface.QueryInterface(IAudioEndpointVolume)
-        return vol_iface, name
+        return vol_iface, name, dev_id
     except Exception as e:
         print(f"Error getting master endpoint: {e}")
-        return None, "Master Volume"
+        return None, "Master Volume", None
 
 
 def _get_grouped_render_sessions(
@@ -657,12 +672,17 @@ class QuickMixerFlyout(ctk.CTkToplevel):
         self._visible = False
         self._focus_out_job = None
         self._meter_poll_job = None
+        self._post_show_refresh_job = None
         self._master_ctrl = None
         self._master_vol = 1.0
         self._master_mute = False
         self._master_dev_name = "Master Output"
+        self._master_dev_id = None
+        self._device_enumerator = None
+        self._last_device_check = 0.0
         self._session_ctrls = {}  # proc_name -> list[SimpleAudioVolume]
         self._session_vols = {}   # proc_name -> (vol, muted)
+        self._session_exes = {}   # proc_name -> exe_path
         self._com_cache_initialized = False
         self._app_rows = {}       # proc_name -> dict of widgets & ctrls (pooled & reused)
         self._active_procs = set()
@@ -1128,6 +1148,19 @@ class QuickMixerFlyout(ctk.CTkToplevel):
         self.lift()
         self.focus_force()
         self._schedule_meter_poll()
+        # Sync all non-expired Windows sessions (including inactive/silent apps)
+        # shortly after reveal so Frame 0 stays instant while matching Windows Volume Mixer.
+        if self._post_show_refresh_job is not None:
+            try:
+                self.after_cancel(self._post_show_refresh_job)
+            except Exception:
+                pass
+        self._post_show_refresh_job = self.after(15, self._post_show_refresh)
+
+    def _post_show_refresh(self):
+        self._post_show_refresh_job = None
+        if self._visible:
+            self.refresh_sessions(use_cache_only=False)
 
     def hide(self):
         self._visible = False
@@ -1137,6 +1170,9 @@ class QuickMixerFlyout(ctk.CTkToplevel):
         if self._meter_poll_job is not None:
             self.after_cancel(self._meter_poll_job)
             self._meter_poll_job = None
+        if self._post_show_refresh_job is not None:
+            self.after_cancel(self._post_show_refresh_job)
+            self._post_show_refresh_job = None
         self.withdraw()
 
     def _schedule_meter_poll(self):
@@ -1155,6 +1191,14 @@ class QuickMixerFlyout(ctk.CTkToplevel):
             return
         try:
             self._update_status_badge()
+            now = time.monotonic()
+            if (now - self._last_device_check) >= 1.0:
+                self._last_device_check = now
+                cur_id = self._get_current_playback_id()
+                if cur_id is not None and cur_id != self._master_dev_id:
+                    self.refresh_sessions()
+                    self._schedule_meter_poll()
+                    return
             live_map = self.get_live_fn() if self.get_live_fn else {}
             for proc_name in list(self._active_procs):
                 row_data = self._app_rows.get(proc_name)
@@ -1214,17 +1258,38 @@ class QuickMixerFlyout(ctk.CTkToplevel):
         except Exception:
             pass
 
+    def _get_current_playback_id(self):
+        if self._device_enumerator is None:
+            try:
+                self._device_enumerator = AudioUtilities.GetDeviceEnumerator()
+            except Exception:
+                self._device_enumerator = None
+                return None
+        dev_id = _get_default_playback_id(self._device_enumerator)
+        if dev_id is None:
+            # Enumerator handle may be stale; retry once with a fresh enumerator
+            try:
+                self._device_enumerator = AudioUtilities.GetDeviceEnumerator()
+                dev_id = _get_default_playback_id(self._device_enumerator)
+            except Exception:
+                self._device_enumerator = None
+        return dev_id
+
     def _ensure_master_ctrl(self, force_refresh: bool = False):
-        if self._master_ctrl is None or force_refresh:
-            vol_iface, dev_name = _get_master_endpoint()
+        cur_id = self._get_current_playback_id()
+        device_changed = cur_id is not None and cur_id != self._master_dev_id
+        if self._master_ctrl is None or force_refresh or device_changed:
+            vol_iface, dev_name, dev_id = _get_master_endpoint()
             self._master_ctrl = vol_iface
             self._master_dev_name = dev_name
+            self._master_dev_id = dev_id if dev_id is not None else cur_id
             if vol_iface:
                 try:
                     self._master_vol = float(vol_iface.GetMasterVolumeLevelScalar())
                     self._master_mute = bool(vol_iface.GetMute())
                 except Exception:
                     pass
+            self._apply_master_ui(self._master_dev_name, self._master_vol, self._master_mute)
         return self._master_ctrl
 
     def _ensure_session_ctrls(self, proc_name: str, force_refresh: bool = False):
@@ -1248,18 +1313,27 @@ class QuickMixerFlyout(ctk.CTkToplevel):
         app_roles: dict,
         hidden_processes=None,
     ):
-        """Build smart-sorted session items from LIVE_SESSIONS_CACHE without COM enumeration."""
+        """Build smart-sorted session items from LIVE_SESSIONS_CACHE and cached sessions without COM enumeration."""
         ms_low = (main_source or "").lower()
         always_hidden = {"audiodg.exe", "system", "idle"}
         extra_hidden = {str(p).strip().lower() for p in (hidden_processes or ()) if str(p).strip()}
+        seen_procs = set()
         items = []
-        for proc_name, live_entry in live_map.items():
+
+        # Include both actively tracked live sessions and previously cached non-expired
+        # (e.g. inactive/silent) sessions so idle apps don't disappear on Frame 0.
+        all_candidates = list(live_map.keys()) + list(self._session_ctrls.keys())
+        for proc_name in all_candidates:
             proc_low = (proc_name or "").lower()
-            if not proc_low or proc_low in always_hidden:
+            if not proc_low or proc_low in seen_procs or proc_low in always_hidden:
                 continue
+            seen_procs.add(proc_low)
             if proc_low in extra_hidden and proc_low != ms_low:
                 continue
+            live_entry = live_map.get(proc_name) or live_map.get(proc_low)
             exe_path = live_entry.get("exe_path", "") if isinstance(live_entry, dict) else ""
+            if not exe_path:
+                exe_path = self._session_exes.get(proc_low, "")
             cached_vol, cached_mute = self._session_vols.get(proc_low, (1.0, False))
             items.append({
                 "proc_name": proc_low,
@@ -1311,7 +1385,15 @@ class QuickMixerFlyout(ctk.CTkToplevel):
         # Update status header
         self._update_status_badge()
 
-        # Master device: reuse cached handle/values when opening from cache
+        # Master device: reuse cached handle/values only if default playback device hasn't changed
+        self._last_device_check = time.monotonic()
+        if use_cache_only and self._com_cache_initialized:
+            cur_id = self._get_current_playback_id()
+            if cur_id is not None and cur_id != self._master_dev_id:
+                use_cache_only = False
+                self._master_ctrl = None
+                self._session_ctrls.clear()
+
         if use_cache_only and self._com_cache_initialized:
             if self._master_ctrl:
                 try:
@@ -1321,9 +1403,10 @@ class QuickMixerFlyout(ctk.CTkToplevel):
                     self._master_ctrl = None
             self._apply_master_ui(self._master_dev_name, self._master_vol, self._master_mute)
         else:
-            vol_iface, dev_name = _get_master_endpoint()
+            vol_iface, dev_name, dev_id = _get_master_endpoint()
             self._master_ctrl = vol_iface
             self._master_dev_name = dev_name
+            self._master_dev_id = dev_id
             if vol_iface:
                 try:
                     self._master_vol = float(vol_iface.GetMasterVolumeLevelScalar())
@@ -1377,6 +1460,7 @@ class QuickMixerFlyout(ctk.CTkToplevel):
             )
             self._session_ctrls = {item["proc_name"]: item["ctrls"] for item in sessions}
             self._session_vols = {item["proc_name"]: (item["volume"], item["muted"]) for item in sessions}
+            self._session_exes = {item["proc_name"]: item.get("exe_path", "") for item in sessions}
             self._com_cache_initialized = True
 
         active_procs = {item["proc_name"] for item in sessions}
