@@ -1,17 +1,51 @@
+"""PySide6 Quick Mixer flyout and Win32 global hotkey manager for Audio Watchdog."""
+
+from __future__ import annotations
+
 import ctypes
 from ctypes import wintypes
 import threading
 import time
-import customtkinter as ctk
-import comtypes
-from PIL import Image
-from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-from pycaw.constants import AudioSessionState, EDataFlow, ERole
+from typing import Callable, Dict, List, Optional, Set
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QFont, QImage, QKeyEvent, QPainter
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 import ui_theme as T
+from audio_worker import AudioBridgeWorker, format_app_name, get_cached_exe_qimage
+from ui_widgets import (
+    AppBadgeIcon,
+    CardFrame,
+    IconButton,
+    MeterSlider,
+    RoleChip,
+    SmoothScrollArea,
+    StatusPill,
+    make_font,
+)
 
 
-# Win32 constants
+# ---------------------------------------------------------------------------
+# Win32 Constants & Global Hotkey Manager (kept 100% compatible)
+# ---------------------------------------------------------------------------
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
@@ -21,10 +55,6 @@ WM_HOTKEY = 0x0312
 WM_APP_RELOAD_HOTKEYS = 0x8001
 SPI_GETWORKAREA = 0x0030
 VK_Z = 0x5A
-SHGFI_ICON = 0x000000100
-SHGFI_LARGEICON = 0x000000000
-BI_RGB = 0
-DIB_RGB_COLORS = 0
 
 HOTKEY_SLOT_IDS = {
     "toggle_flyout": 1,
@@ -108,7 +138,7 @@ def parse_hotkey_string(hotkey_str: str):
             mods |= MOD_WIN
         else:
             if key_token is not None:
-                return None  # multiple non-modifier keys
+                return None
             key_token = up
 
     if not key_token:
@@ -182,159 +212,23 @@ class RECT(ctypes.Structure):
     ]
 
 
-class SHFILEINFOW(ctypes.Structure):
-    _fields_ = [
-        ("hIcon", wintypes.HICON),
-        ("iIcon", ctypes.c_int),
-        ("dwAttributes", wintypes.DWORD),
-        ("szDisplayName", wintypes.WCHAR * 260),
-        ("szTypeName", wintypes.WCHAR * 80),
-    ]
-
-
-class ICONINFO(ctypes.Structure):
-    _fields_ = [
-        ("fIcon", wintypes.BOOL),
-        ("xHotspot", wintypes.DWORD),
-        ("yHotspot", wintypes.DWORD),
-        ("hbmMask", wintypes.HBITMAP),
-        ("hbmColor", wintypes.HBITMAP),
-    ]
-
-
-class BITMAP(ctypes.Structure):
-    _fields_ = [
-        ("bmType", wintypes.LONG),
-        ("bmWidth", wintypes.LONG),
-        ("bmHeight", wintypes.LONG),
-        ("bmWidthBytes", wintypes.LONG),
-        ("bmPlanes", wintypes.WORD),
-        ("bmBitsPixel", wintypes.WORD),
-        ("bmBits", ctypes.c_void_p),
-    ]
-
-
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", wintypes.LONG),
-        ("biHeight", wintypes.LONG),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", wintypes.LONG),
-        ("biYPelsPerMeter", wintypes.LONG),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
-    ]
-
-
-_ICON_CACHE = {}  # key (exe_path or proc_name) -> ctk.CTkImage or None
-
-
-def _extract_exe_icon(exe_path: str, size: int = 20):
-    """Extract an executable's icon via Win32 SHGetFileInfoW and return a PIL RGBA Image."""
-    if not exe_path:
-        return None
-    try:
-        shfi = SHFILEINFOW()
-        res = ctypes.windll.shell32.SHGetFileInfoW(
-            exe_path,
-            0,
-            ctypes.byref(shfi),
-            ctypes.sizeof(shfi),
-            SHGFI_ICON | SHGFI_LARGEICON,
-        )
-        if not res or not shfi.hIcon:
-            return None
-
-        hicon = shfi.hIcon
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
-        ii = ICONINFO()
-        if not user32.GetIconInfo(hicon, ctypes.byref(ii)):
-            user32.DestroyIcon(hicon)
-            return None
-
-        try:
-            if not ii.hbmColor:
-                return None
-            bm = BITMAP()
-            gdi32.GetObjectW(ii.hbmColor, ctypes.sizeof(bm), ctypes.byref(bm))
-            w, h = bm.bmWidth, bm.bmHeight
-            if w <= 0 or h <= 0:
-                return None
-
-            bmi = BITMAPINFOHEADER()
-            bmi.biSize = ctypes.sizeof(bmi)
-            bmi.biWidth = w
-            bmi.biHeight = -h  # top-down DIB
-            bmi.biPlanes = 1
-            bmi.biBitCount = 32
-            bmi.biCompression = BI_RGB
-
-            buf = ctypes.create_string_buffer(w * h * 4)
-            hdc = user32.GetDC(None)
-            gdi32.GetDIBits(hdc, ii.hbmColor, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
-            user32.ReleaseDC(None, hdc)
-
-            img = Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).copy()
-
-            # Legacy icons without an alpha channel have alpha=0 everywhere; make opaque using mask fallback
-            if img.getextrema()[3][1] == 0:
-                r, g, b, _ = img.split()
-                mask_buf = ctypes.create_string_buffer(w * h * 4)
-                hdc = user32.GetDC(None)
-                gdi32.GetDIBits(hdc, ii.hbmMask, 0, h, mask_buf, ctypes.byref(bmi), DIB_RGB_COLORS)
-                user32.ReleaseDC(None, hdc)
-                mask_img = Image.frombuffer("RGBA", (w, h), mask_buf, "raw", "BGRA", 0, 1).copy()
-                alpha = mask_img.convert("L").point(lambda v: 0 if v > 127 else 255)
-                img = Image.merge("RGBA", (r, g, b, alpha))
-
-            if img.size != (size, size):
-                img = img.resize((size, size), Image.LANCZOS)
-            return img
-        finally:
-            if ii.hbmColor:
-                gdi32.DeleteObject(ii.hbmColor)
-            if ii.hbmMask:
-                gdi32.DeleteObject(ii.hbmMask)
-            user32.DestroyIcon(hicon)
-    except Exception:
-        return None
-
-
-def get_app_icon(proc_name: str, exe_path: str = "", size: int = 20):
-    """Return cached ctk.CTkImage for the given process/exe path, or None."""
-    proc_key = f"proc:{proc_name}:{size}".lower() if proc_name else ""
-    exe_key = f"exe:{exe_path}:{size}".lower() if exe_path else ""
-    if exe_key and exe_key in _ICON_CACHE:
-        return _ICON_CACHE[exe_key]
-    if not exe_key and proc_key in _ICON_CACHE:
-        return _ICON_CACHE[proc_key]
-    if not exe_path:
-        # Don't poison cache with None when exe_path isn't known yet
-        return None
-    pil_img = _extract_exe_icon(exe_path, size=size)
-    if pil_img is not None:
-        ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(size, size))
-        _ICON_CACHE[exe_key] = ctk_img
-        if proc_key:
-            _ICON_CACHE[proc_key] = ctk_img
-        return ctk_img
-    _ICON_CACHE[exe_key] = None
-    return None
-
-
-# Backwards-compatible alias
-_get_app_icon = get_app_icon
-
-
 def get_work_area():
     rect = RECT()
     ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+def get_logical_work_area(widget: QWidget) -> QRect:
+    """Return the primary/cursor screen's available work area in Qt logical pixels."""
+    from PySide6.QtGui import QCursor, QGuiApplication
+
+    scr = QGuiApplication.screenAt(QCursor.pos())
+    if scr is None:
+        scr = widget.screen() or QGuiApplication.primaryScreen()
+    if scr is not None:
+        return scr.availableGeometry()
+    left, top, right, bottom = get_work_area()
+    return QRect(left, top, max(400, right - left), max(300, bottom - top))
 
 
 class GlobalHotkeyManager:
@@ -373,11 +267,10 @@ class GlobalHotkeyManager:
         if tid is not None:
             try:
                 ctypes.windll.user32.PostThreadMessageW(tid, WM_APP_RELOAD_HOTKEYS, 0, 0)
-            except Exception as e:
-                print(f"Hotkey reload post error: {e}")
+            except Exception:
+                pass
 
     def _register_all(self, user32):
-        # Unregister all previously registered hotkeys
         for hk_id in list(self._registered_ids):
             try:
                 user32.UnregisterHotKey(None, hk_id)
@@ -417,7 +310,6 @@ class GlobalHotkeyManager:
                 self._registered_ids.add(hk_id)
             else:
                 errors[slot] = f"Could not register {norm} (already in use by another app)"
-                print(f"Warning: Could not register global hotkey {norm} for {slot}")
 
         with self._lock:
             self._last_errors = dict(errors)
@@ -431,8 +323,6 @@ class GlobalHotkeyManager:
     def _listener(self):
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
-
-        # Ensure this thread has a Win32 message queue before storing thread ID
         msg = wintypes.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
 
@@ -452,8 +342,8 @@ class GlobalHotkeyManager:
                     if cb is not None:
                         try:
                             cb()
-                        except Exception as e:
-                            print(f"Hotkey callback error ({slot}): {e}")
+                        except Exception:
+                            pass
         finally:
             for hk_id in list(self._registered_ids):
                 try:
@@ -463,206 +353,258 @@ class GlobalHotkeyManager:
             self._registered_ids.clear()
 
 
-def start_global_hotkey_listener(on_trigger, modifiers=MOD_CONTROL | MOD_SHIFT, vk=VK_Z):
-    """Backwards-compatible single-hotkey listener wrapper."""
-    mgr = GlobalHotkeyManager(
-        callbacks={"toggle_flyout": on_trigger},
-        initial_hotkeys={"toggle_flyout": "Ctrl+Shift+Z"},
-    )
-    return mgr.start()
+# ---------------------------------------------------------------------------
+# Quick Mixer Application Row (Pooled & Reused)
+# ---------------------------------------------------------------------------
+class _MixerAppRow(CardFrame):
+    volume_edited = Signal(str, float)
+    mute_clicked = Signal(str)
+    pin_clicked = Signal(str)
+    role_clicked = Signal(str)
+    drag_state_changed = Signal(bool)
 
+    def __init__(self, proc_name: str, display_name: str, exe_path: str = "", parent: Optional[QWidget] = None):
+        super().__init__(elevated=False, parent=parent)
+        self.proc_name = proc_name
+        self.display_name = display_name
+        self.exe_path = exe_path
+        self._vol = 1.0
+        self._muted = False
+        self._playing = False
+        self._role_label = "Default"
+        self._pin_val: Optional[float] = None
+        self._selected = False
+        self._peak_live = 0.0
 
-def format_app_name(proc_name: str) -> str:
-    base = proc_name.rsplit(".", 1)[0]
-    if not base:
-        return proc_name
-    return base[0].upper() + base[1:]
+        self._root = QVBoxLayout(self)
+        self._top = QHBoxLayout()
+        self._bottom = QHBoxLayout()
 
+        # Live indicator dot
+        self.live_dot = QFrame()
+        self.live_dot.setFixedSize(7, 7)
 
-_format_app_name = format_app_name
+        # App icon badge
+        self.icon_badge = AppBadgeIcon(display_name, size=20)
+        cached_img = get_cached_exe_qimage(exe_path, size=48)
+        if cached_img is not None:
+            self.icon_badge.set_qimage(cached_img)
 
+        # App display name
+        self.name_lbl = QLabel(display_name)
+        self.name_lbl.setMinimumWidth(50)
 
-def disable_window_backdrop(window):
-    """Ask Windows DWM to use dark title bar text and disable Mica/Acrylic backdrop."""
-    try:
-        window.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
-        dwmapi = ctypes.windll.dwmapi
-        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 -> 1
-        dark_mode = ctypes.c_int(1)
-        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_mode), ctypes.sizeof(dark_mode))
-        # DWMWA_SYSTEMBACKDROP_TYPE = 38 -> 1 (DWMSBT_NONE)
-        backdrop_none = ctypes.c_int(1)
-        dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop_none), ctypes.sizeof(backdrop_none))
-        # DWMWA_WINDOW_CORNER_PREFERENCE = 33 -> 2 (DWMWCP_ROUND)
-        round_pref = ctypes.c_int(2)
-        dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(round_pref), ctypes.sizeof(round_pref))
-    except Exception:
-        pass
+        # Role chip
+        self.role_chip = RoleChip()
+        self.role_chip.clicked.connect(lambda: self.role_clicked.emit(self.proc_name))
 
+        # Pin button (compact chip button so "PIN 50%" is crisp and readable)
+        self.pin_btn = QPushButton("Pin")
+        self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pin_btn.setFixedHeight(19)
+        self.pin_btn.setToolTip("Pin launch volume (P)")
+        self.pin_btn.clicked.connect(lambda: self.pin_clicked.emit(self.proc_name))
 
-def _get_default_playback_id(enumerator=None):
-    """Return the endpoint ID string for the current default playback device, or None."""
-    try:
-        enum = enumerator if enumerator is not None else AudioUtilities.GetDeviceEnumerator()
-        dev = enum.GetDefaultAudioEndpoint(
-            EDataFlow.eRender.value,
-            ERole.eMultimedia.value,
-        )
-        return dev.GetId() if dev else None
-    except Exception:
-        return None
+        # Percentage readout (monospace/tabular width so zero jitter!)
+        self.pct_lbl = QLabel("100%")
+        self.pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.pct_lbl.setFixedWidth(40)
 
+        # Mute icon button
+        self.mute_btn = IconButton("speaker", size=24, icon_size=14, tooltip="Mute / Unmute (M)")
+        self.mute_btn.clicked.connect(lambda: self.mute_clicked.emit(self.proc_name))
 
-def _get_master_endpoint():
-    """Return (volume_interface, device_name, device_id) for the default playback device."""
-    try:
-        speakers = AudioUtilities.GetSpeakers()
-        if not speakers:
-            return None, "Master Volume", None
+        # Integrated volume + VU meter slider
+        self.slider = MeterSlider(0.0, 1.0, 1.0, wheel_step=0.05, fine_step=0.01, show_meter=True)
+        self.slider.value_changed.connect(self._on_slider_val)
+        self.slider.drag_started.connect(lambda: self.drag_state_changed.emit(True))
+        self.slider.drag_ended.connect(lambda: self.drag_state_changed.emit(False))
 
-        name = getattr(speakers, "FriendlyName", None) or "Master Volume"
-        dev_id = getattr(speakers, "id", None)
+        self._top.setSpacing(6)
+        self._top.addWidget(self.live_dot)
+        self._top.addWidget(self.icon_badge)
+        self._top.addWidget(self.name_lbl, 1)
+        self._top.addWidget(self.role_chip)
+        self._top.addWidget(self.pin_btn)
+        self._top.addWidget(self.pct_lbl)
 
-        vol_iface = getattr(speakers, "EndpointVolume", None)
-        if vol_iface is not None:
-            return vol_iface, name, dev_id
+        self._bottom.setSpacing(7)
+        self._bottom.addWidget(self.mute_btn)
+        self._bottom.addWidget(self.slider, 1)
 
-        dev = getattr(speakers, "_dev", speakers)
-        interface = dev.Activate(
-            IAudioEndpointVolume._iid_,
-            comtypes.CLSCTX_INPROC_SERVER,
-            None,
-        )
-        vol_iface = interface.QueryInterface(IAudioEndpointVolume)
-        return vol_iface, name, dev_id
-    except Exception as e:
-        print(f"Error getting master endpoint: {e}")
-        return None, "Master Volume", None
+        self._root.addLayout(self._top)
+        self._root.addLayout(self._bottom)
 
+        self.apply_theme()
 
-def _get_grouped_render_sessions(
-    main_source: str = "",
-    app_roles=None,
-    live_map=None,
-    audio_threshold: float = 0.01,
-    hidden_processes=None,
-):
-    """Return smart-sorted list of dicts: {proc_name, exe_path, display_name, volume, muted, ctrls}.
+    def _on_slider_val(self, val: float) -> None:
+        self._vol = val
+        self._update_pct()
+        self.volume_edited.emit(self.proc_name, val)
 
-    Priority order:
-      1. Current main_source process
-      2. Actively playing / audio-peaking apps (is_playing or peak > audio_threshold)
-      3. Apps with an explicit entry in app_roles
-      4. All other idle/ignored apps
-    Within each tier, sorted alphabetically by display_name.lower().
-    """
-    ms_low = (main_source or "").lower()
-    always_hidden = {"audiodg.exe", "system", "idle"}
-    extra_hidden = {str(p).strip().lower() for p in (hidden_processes or ()) if str(p).strip()}
-    grouped = {}
-    try:
-        sessions = AudioUtilities.GetAllSessions()
-        for session in sessions:
-            try:
-                if not session.Process:
-                    continue
-                state = getattr(session, "State", None)
-                if state is None and hasattr(session, "_ctl"):
-                    state = session._ctl.GetState()
-                if state == AudioSessionState.Expired.value or state == AudioSessionState.Expired:
-                    continue
-                if not session.SimpleAudioVolume:
-                    continue
+    def _update_pct(self) -> None:
+        t = T.get_theme()
+        txt = f"{int(round(self._vol * 100))}%"
+        if self.pct_lbl.text() != txt:
+            self.pct_lbl.setText(txt)
+        col = t.danger if self._muted else t.text_primary
+        self.pct_lbl.setStyleSheet(f"color: {col}; background: transparent; border: none;")
 
-                proc_name = session.Process.name().lower()
-                if proc_name in always_hidden:
-                    continue
-                if proc_name in extra_hidden and proc_name != ms_low:
-                    continue
+    def _style_dot(self) -> None:
+        t = T.get_theme()
+        col = t.status_idle if self._playing else t.border_strong
+        self.live_dot.setStyleSheet(f"background-color: {col}; border-radius: 3px; border: none;")
 
-                ctrl = session.SimpleAudioVolume
-                if proc_name not in grouped:
-                    try:
-                        exe_path = session.Process.exe()
-                    except Exception:
-                        exe_path = ""
-                    grouped[proc_name] = {
-                        "proc_name": proc_name,
-                        "exe_path": exe_path,
-                        "display_name": format_app_name(proc_name),
-                        "volume": float(ctrl.GetMasterVolume()),
-                        "muted": bool(ctrl.GetMute()),
-                        "ctrls": [ctrl],
-                    }
-                else:
-                    grouped[proc_name]["ctrls"].append(ctrl)
-            except Exception:
-                continue
-    except Exception:
-        pass
-
-    ms_low = (main_source or "").lower()
-    roles = app_roles or {}
-    lmap = live_map or {}
-
-    def _sort_key(item):
-        proc = item["proc_name"]
-        if proc == ms_low:
-            tier = 0
+    def _style_pin(self) -> None:
+        t = T.get_theme()
+        if self._pin_val is not None:
+            pct = int(round(self._pin_val * 100))
+            self.pin_btn.setText(f"PIN {pct}%")
+            self.pin_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {t.accent_dim}; color: {t.accent}; "
+                f"border: 1px solid {t.accent}; border-radius: {max(3, min(5, t.radius_pill // 2))}px; "
+                f"padding: 0px 6px; font-size: 9px; font-weight: 700; }}"
+                f"QPushButton:hover {{ background-color: {t.bg_hover}; }}"
+            )
+            self.slider.set_marker(self._pin_val)
         else:
-            live = lmap.get(proc)
-            if isinstance(live, dict):
-                is_playing = bool(live.get("is_playing", False))
-                peak = float(live.get("peak", 0.0))
-            else:
-                is_playing = bool(live)
-                peak = 0.0
-            if is_playing or peak > audio_threshold:
-                tier = 1
-            elif proc in roles:
-                tier = 2
-            else:
-                tier = 3
-        return (tier, item["display_name"].lower())
+            self.pin_btn.setText("Pin")
+            self.pin_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {t.bg_elevated}; color: {t.text_muted}; "
+                f"border: 1px solid {t.border_subtle}; border-radius: {max(3, min(5, t.radius_pill // 2))}px; "
+                f"padding: 0px 6px; font-size: 9px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background-color: {t.bg_hover}; color: {t.text_primary}; border-color: {t.border_strong}; }}"
+            )
+            self.slider.set_marker(None)
 
-    return sorted(grouped.values(), key=_sort_key)
+    def _style_mute(self) -> None:
+        t = T.get_theme()
+        self.mute_btn.set_icon("speaker_muted" if self._muted else "speaker")
+        if self._muted:
+            self.mute_btn.set_state_style(danger=True, fg=t.danger, bg=t.danger_dim, border=t.danger)
+        else:
+            self.mute_btn.set_state_style(show_border=True, fg=t.text_secondary, bg=t.bg_elevated, border=t.border_subtle)
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = selected
+        self.set_accent_border(selected)
+
+    def apply_theme(self) -> None:
+        t = T.get_theme()
+        self.refresh_style()
+        self._root.setContentsMargins(t.row_pad_h, t.row_pad_v, t.row_pad_h, t.row_pad_v)
+        self._root.setSpacing(2 if t.compact_row else 4)
+        self.name_lbl.setFont(make_font(11 if t.compact_row else 12, QFont.Weight.DemiBold))
+        self.name_lbl.setStyleSheet(f"color: {t.text_primary}; background: transparent; border: none;")
+        self.pct_lbl.setFont(make_font(11, QFont.Weight.DemiBold, mono=True))
+        self.slider.setMinimumHeight(t.slider_height + 2)
+        self.role_chip.set_role(self._role_label)
+        self._style_dot()
+        self._style_pin()
+        self._style_mute()
+        self._update_pct()
+
+    def update_data(
+        self,
+        exe_path: str,
+        vol: float,
+        muted: bool,
+        is_playing: bool,
+        role_label: str,
+        pin_val: Optional[float],
+    ) -> None:
+        if exe_path and exe_path != self.exe_path:
+            self.exe_path = exe_path
+            qimg = get_cached_exe_qimage(exe_path, size=48)
+            if qimg is not None:
+                self.icon_badge.set_qimage(qimg)
+
+        if not self.slider.is_dragging():
+            if abs(self._vol - vol) > 0.004:
+                self._vol = vol
+                self.slider.set_value(vol, emit=False)
+                self._update_pct()
+
+        if self._muted != muted:
+            self._muted = muted
+            self.slider.set_muted(muted)
+            self._style_mute()
+            self._update_pct()
+
+        if self._playing != is_playing:
+            self._playing = is_playing
+            self._style_dot()
+
+        if self._role_label != role_label:
+            self._role_label = role_label
+            self.role_chip.set_role(role_label)
+
+        if self._pin_val != pin_val:
+            self._pin_val = pin_val
+            self._style_pin()
+
+    def set_icon_if_match(self, exe_path: str, qimg: QImage) -> None:
+        if self.exe_path and self.exe_path.lower() == exe_path.lower():
+            self.icon_badge.set_qimage(qimg)
+
+    def set_peak(self, peak: float, is_playing: bool) -> None:
+        self._peak_live = peak
+        self.slider.set_peak(0.0 if self._muted else peak)
+        if self._playing != is_playing:
+            self._playing = is_playing
+            self._style_dot()
+
+    def set_external_state(self, vol: float, muted: bool) -> None:
+        if not self.slider.is_dragging():
+            self._vol = vol
+            self.slider.set_value(vol, emit=False)
+        self._muted = muted
+        self.slider.set_muted(muted)
+        self._style_mute()
+        self._update_pct()
 
 
-class QuickMixerFlyout(ctk.CTkToplevel):
-    """Modern floating quick volume mixer anchored above the system tray."""
+# ---------------------------------------------------------------------------
+# Quick Mixer Flyout Window
+# ---------------------------------------------------------------------------
+class QuickMixerFlyout(QWidget):
+    """60fps floating Quick Volume Mixer with Compact Card and Full-Height Drawer modes."""
 
-    WIDTH = 396
-    SCROLL_STEP = 0.05  # 5% per arrow key
+    WIDTH_STANDARD = 396
+    WIDTH_STUDIO = 374
+    COMPACT_MAX_H = 660
+    COMPACT_MIN_H = 230
+    SCROLL_STEP = 0.05
 
     def __init__(
         self,
-        master,
-        config_ref,
-        save_config_fn,
-        open_settings_fn,
-        get_status_fn=None,
-        get_live_fn=None,
-        config_lock=None,
-        log_event_fn=None,
-        on_role_changed_fn=None,
-        on_manual_main_adjust_fn=None,
+        worker: AudioBridgeWorker,
+        config_ref: dict,
+        config_lock: threading.RLock,
+        save_config_fn: Callable[[], None],
+        open_settings_fn: Callable[[], None],
+        get_status_fn: Callable[[], str],
+        get_live_fn: Callable[[], dict],
+        log_event_fn: Optional[Callable[[str, str], None]] = None,
+        on_role_changed_fn: Optional[Callable[[], None]] = None,
+        on_layout_changed_fn: Optional[Callable[[str], None]] = None,
         audio_threshold: float = 0.01,
-        is_watchdog_paused_fn=None,
-        on_toggle_watchdog_pause_fn=None,
-        get_snooze_state_fn=None,
-        on_snooze_trigger_fn=None,
+        is_watchdog_paused_fn: Optional[Callable[[], bool]] = None,
+        on_toggle_watchdog_pause_fn: Optional[Callable[[str], None]] = None,
+        get_snooze_state_fn: Optional[Callable[[], tuple]] = None,
+        on_snooze_trigger_fn: Optional[Callable[[str], None]] = None,
     ):
-        super().__init__(master)
+        super().__init__(None)
+        self.worker = worker
         self.config_ref = config_ref
+        self.config_lock = config_lock
         self.save_config_fn = save_config_fn
         self.open_settings_fn = open_settings_fn
         self.get_status_fn = get_status_fn
         self.get_live_fn = get_live_fn
-        self.config_lock = config_lock or threading.RLock()
         self.log_event_fn = log_event_fn
         self.on_role_changed_fn = on_role_changed_fn
-        self.on_manual_main_adjust_fn = on_manual_main_adjust_fn
+        self.on_layout_changed_fn = on_layout_changed_fn
         self.audio_threshold = audio_threshold
         self.is_watchdog_paused_fn = is_watchdog_paused_fn
         self.on_toggle_watchdog_pause_fn = on_toggle_watchdog_pause_fn
@@ -670,398 +612,536 @@ class QuickMixerFlyout(ctk.CTkToplevel):
         self.on_snooze_trigger_fn = on_snooze_trigger_fn
 
         self._visible = False
-        self._focus_out_job = None
-        self._meter_poll_job = None
-        self._post_show_refresh_job = None
-        self._master_ctrl = None
+        self._hiding = False
+        self._last_hidden_at = 0.0
+        self._layout_mode = self._read_layout_mode()
         self._master_vol = 1.0
         self._master_mute = False
-        self._master_dev_name = "Master Output"
-        self._master_dev_id = None
-        self._device_enumerator = None
-        self._last_device_check = 0.0
-        self._session_ctrls = {}  # proc_name -> list[SimpleAudioVolume]
-        self._session_vols = {}   # proc_name -> (vol, muted)
-        self._session_exes = {}   # proc_name -> exe_path
-        self._com_cache_initialized = False
-        self._app_rows = {}       # proc_name -> dict of widgets & ctrls (pooled & reused)
-        self._active_procs = set()
-        self._row_order = []      # ["__master__", proc_name_1, ...]
-        self._packed_order = []   # last visual pack order of app proc_names
+        self._master_name = "Master Output"
+        self._rows: Dict[str, _MixerAppRow] = {}
+        self._active_procs: Set[str] = set()
+        self._packed_order: List[str] = []
+        self._row_order: List[str] = ["__master__"]
         self._selected_idx = 0
-        self._empty_frame = None
-        self._last_master_name = None
-        self._geometry_set = None
-        self._last_status_raw = None
+        self._any_dragging = False
         self._last_ctrl_sig = None
+        self._last_ballistic_ts = time.monotonic()
+        self._pending_sessions_cache = None
 
-        self.overrideredirect(True)
-        self.attributes("-topmost", True)
-        self.configure(fg_color=T.BG_WINDOW)
-        disable_window_backdrop(self)
-
-        # Outer shell card
-        self.container = ctk.CTkFrame(
-            self,
-            fg_color=T.BG_WINDOW,
-            border_width=1,
-            border_color=T.BORDER_STRONG,
-            corner_radius=14,
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.container.pack(fill="both", expand=True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        # Build UI shell
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(0, 0, 0, 0)
+
+        self.shell = QFrame(self)
+        self.shell.setObjectName("flyoutShell")
+        self._outer.addWidget(self.shell)
+
+        self._main_lay = QVBoxLayout(self.shell)
+        self._main_lay.setContentsMargins(14, 12, 14, 10)
+        self._main_lay.setSpacing(8)
 
         self._build_header()
+        self._build_quick_controls()
         self._build_master_card()
         self._build_apps_section()
         self._build_footer()
 
-        self.bind("<Escape>", lambda e: self.hide())
-        self.bind("<FocusOut>", self._on_focus_out)
-        self.bind("<Up>", lambda e: self._move_selection(-1))
-        self.bind("<Down>", lambda e: self._move_selection(1))
-        self.bind("<Left>", lambda e: self._adjust_selected_volume(-self.SCROLL_STEP))
-        self.bind("<Right>", lambda e: self._adjust_selected_volume(self.SCROLL_STEP))
-        self.bind("<m>", lambda e: self._mute_selected())
-        self.bind("<M>", lambda e: self._mute_selected())
-        self.bind("<p>", lambda e: self._pin_selected())
-        self.bind("<P>", lambda e: self._pin_selected())
-        self.bind("<r>", lambda e: self._cycle_selected_role())
-        self.bind("<R>", lambda e: self._cycle_selected_role())
+        # Connect worker signals (Qt queues safely across threads)
+        self.worker.sessions_ready.connect(self._on_sessions_ready)
+        self.worker.peaks_ready.connect(self._on_peaks_ready)
+        self.worker.master_changed.connect(self._on_master_external)
+        self.worker.app_state_changed.connect(self._on_app_external)
+        self.worker.icon_ready.connect(self._on_icon_ready)
 
-        self.withdraw()
+        # 60fps ballistics timer (ONLY runs while flyout is visible and meters move!)
+        self._ballistics_timer = QTimer(self)
+        self._ballistics_timer.setInterval(16)
+        self._ballistics_timer.timeout.connect(self._tick_ballistics)
 
-    def _build_header(self):
-        header = ctk.CTkFrame(self.container, fg_color="transparent")
-        header.pack(fill="x", padx=14, pady=(12, 6))
+        # Lightweight status badge sync while visible
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(250)
+        self._status_timer.timeout.connect(self._sync_status_and_controls)
 
-        left = ctk.CTkFrame(header, fg_color="transparent")
-        left.pack(side="left", fill="x", expand=True)
+        # Smooth show/hide animations
+        self._show_group = QParallelAnimationGroup(self)
+        self._pos_anim = QPropertyAnimation(self, b"pos")
+        self._pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._pos_anim.setDuration(155)
+        self._opacity_anim = QPropertyAnimation(self, b"windowOpacity")
+        self._opacity_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._opacity_anim.setDuration(140)
+        self._show_group.addAnimation(self._pos_anim)
+        self._show_group.addAnimation(self._opacity_anim)
 
-        # Accent indicator dot + title
-        title_row = ctk.CTkFrame(left, fg_color="transparent")
-        title_row.pack(anchor="w")
+        self._hide_anim = QPropertyAnimation(self, b"windowOpacity")
+        self._hide_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._hide_anim.setDuration(105)
+        self._hide_anim.finished.connect(self._finish_hide)
 
-        ctk.CTkFrame(
-            title_row,
-            width=8,
-            height=8,
-            corner_radius=4,
-            fg_color=T.ACCENT,
-        ).pack(side="left", padx=(0, 7))
+        self.apply_theme()
+        self.hide()
 
-        ctk.CTkLabel(
-            title_row,
-            text="Quick Mixer",
-            font=T.font(15, "bold"),
-            text_color=T.TEXT_PRIMARY,
-        ).pack(side="left")
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+    def _build_header(self) -> None:
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
 
-        # Live status pill
-        self.status_pill = ctk.CTkFrame(
-            header,
-            fg_color=T.STATUS_IDLE_BG,
-            corner_radius=10,
-            height=22,
+        self.accent_dot = QFrame()
+        self.accent_dot.setFixedSize(8, 8)
+        hdr.addWidget(self.accent_dot)
+
+        self.title_lbl = QLabel("Quick Mixer")
+        hdr.addWidget(self.title_lbl)
+
+        hdr.addSpacing(4)
+        self.status_pill = StatusPill()
+        hdr.addWidget(self.status_pill)
+        hdr.addStretch()
+
+        self.layout_btn = IconButton("expand", size=26, icon_size=14, tooltip="Toggle Compact / Side Drawer")
+        self.layout_btn.clicked.connect(self._toggle_layout_mode)
+        hdr.addWidget(self.layout_btn)
+
+        self.settings_btn = IconButton("settings", size=26, icon_size=14, tooltip="Open Settings")
+        self.settings_btn.clicked.connect(self._open_settings)
+        hdr.addWidget(self.settings_btn)
+
+        self.close_btn = IconButton("close", size=26, icon_size=14, tooltip="Close (Esc)")
+        self.close_btn.clicked.connect(self.hide_flyout)
+        hdr.addWidget(self.close_btn)
+
+        self._main_lay.addLayout(hdr)
+
+    def _build_quick_controls(self) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+
+        self.pause_wd_btn = QPushButton("Pause Watchdog")
+        self.pause_wd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pause_wd_btn.setFixedHeight(28)
+        self.pause_wd_btn.clicked.connect(self._on_click_pause_wd)
+        row.addWidget(self.pause_wd_btn, 1)
+
+        self.snooze_btn = QPushButton("Snooze Trigger")
+        self.snooze_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.snooze_btn.setFixedHeight(28)
+        self.snooze_btn.clicked.connect(self._on_click_snooze)
+        row.addWidget(self.snooze_btn, 1)
+
+        self._main_lay.addLayout(row)
+
+    def _build_master_card(self) -> None:
+        self.master_card = CardFrame(elevated=False)
+        lay = QVBoxLayout(self.master_card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(5)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.out_badge = QLabel("OUT")
+        self.out_badge.setFixedHeight(19)
+        self.out_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(self.out_badge)
+
+        self.master_name_lbl = QLabel("Master Output")
+        self.master_name_lbl.setMinimumWidth(80)
+        top.addWidget(self.master_name_lbl, 1)
+
+        self.master_pct_lbl = QLabel("100%")
+        self.master_pct_lbl.setFixedWidth(44)
+        self.master_pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.master_pct_lbl)
+        lay.addLayout(top)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(8)
+        self.master_mute_btn = IconButton("speaker", size=26, icon_size=15, tooltip="Mute Master Output (M)")
+        self.master_mute_btn.clicked.connect(self._toggle_master_mute)
+        ctrl.addWidget(self.master_mute_btn)
+
+        self.master_slider = MeterSlider(0.0, 1.0, 1.0, wheel_step=0.05, fine_step=0.01, show_meter=True)
+        self.master_slider.value_changed.connect(self._on_master_slider)
+        self.master_slider.drag_started.connect(lambda: self._set_dragging(True))
+        self.master_slider.drag_ended.connect(lambda: self._set_dragging(False))
+        ctrl.addWidget(self.master_slider, 1)
+        lay.addLayout(ctrl)
+
+        self._main_lay.addWidget(self.master_card)
+
+    def _build_apps_section(self) -> None:
+        sec = QHBoxLayout()
+        sec.setContentsMargins(2, 2, 2, 0)
+        self.apps_hdr_lbl = QLabel("APPLICATIONS")
+        sec.addWidget(self.apps_hdr_lbl)
+        sec.addStretch()
+        self.app_count_lbl = QLabel("0 apps")
+        sec.addWidget(self.app_count_lbl)
+        self._main_lay.addLayout(sec)
+
+        self.scroll = SmoothScrollArea(self)
+        self.apps_host = QWidget()
+        self.apps_host.setObjectName("flatRow")
+        self.apps_lay = QVBoxLayout(self.apps_host)
+        self.apps_lay.setContentsMargins(0, 0, 2, 0)
+        self.apps_lay.setSpacing(T.get_theme().row_gap)
+
+        self.empty_card = CardFrame(elevated=False)
+        el = QVBoxLayout(self.empty_card)
+        el.setContentsMargins(16, 20, 16, 20)
+        el.setSpacing(4)
+        self.empty_title = QLabel("No active audio apps")
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_sub = QLabel("Start playing audio in an app to control it here.")
+        self.empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_sub.setWordWrap(True)
+        el.addWidget(self.empty_title)
+        el.addWidget(self.empty_sub)
+        self.apps_lay.addWidget(self.empty_card)
+        self.apps_lay.addStretch(1)
+
+        self.scroll.setWidget(self.apps_host)
+        self._main_lay.addWidget(self.scroll, 1)
+
+    def _build_footer(self) -> None:
+        self.footer_div = QFrame()
+        self.footer_div.setFixedHeight(1)
+        self._main_lay.addWidget(self.footer_div)
+
+        ftr = QHBoxLayout()
+        ftr.setContentsMargins(2, 0, 2, 0)
+        self.hints_lbl = QLabel("↑↓ Nav · ←→ Vol · M Mute · P Pin · R Role · Esc")
+        ftr.addWidget(self.hints_lbl)
+        ftr.addStretch()
+        self.profile_badge = QLabel("Default")
+        ftr.addWidget(self.profile_badge)
+        self._main_lay.addLayout(ftr)
+
+    # ------------------------------------------------------------------
+    # Theme & Layout Mode
+    # ------------------------------------------------------------------
+    def _read_layout_mode(self) -> str:
+        with self.config_lock:
+            return T.normalize_layout_key(self.config_ref.get("flyout_layout", "compact"))
+
+    def _target_width(self) -> int:
+        return self.WIDTH_STUDIO if T.get_theme().compact_row else self.WIDTH_STANDARD
+
+    def set_layout_mode(self, mode: str, persist: bool = False) -> None:
+        mode = T.normalize_layout_key(mode)
+        self._layout_mode = mode
+        self.layout_btn.set_icon("collapse" if mode == "drawer" else "expand")
+        self.layout_btn.setToolTip(
+            "Switch to Compact Card" if mode == "drawer" else "Expand to Side Drawer"
         )
-        self.status_pill.pack(side="left", padx=(0, 6))
+        if persist:
+            with self.config_lock:
+                self.config_ref["flyout_layout"] = mode
+            self.save_config_fn()
+            if self.on_layout_changed_fn:
+                try:
+                    self.on_layout_changed_fn(mode)
+                except Exception:
+                    pass
+        if self._visible:
+            self._reposition_now(animate=True)
 
-        self.status_dot = ctk.CTkFrame(
-            self.status_pill,
-            width=6,
-            height=6,
-            corner_radius=3,
-            fg_color=T.STATUS_IDLE,
+    def _toggle_layout_mode(self) -> None:
+        self.set_layout_mode("compact" if self._layout_mode == "drawer" else "drawer", persist=True)
+
+    def apply_theme(self) -> None:
+        t = T.get_theme()
+        self.setStyleSheet(
+            T.build_qss(t) + " QWidget#flatRow { background: transparent; border: none; }"
         )
-        self.status_dot.pack(side="left", padx=(8, 4), pady=7)
-
-        self.status_lbl = ctk.CTkLabel(
-            self.status_pill,
-            text="Watching",
-            font=T.font(10, "bold"),
-            text_color=T.STATUS_IDLE,
+        self.shell.setStyleSheet(
+            f"QFrame#flyoutShell {{ background-color: {t.bg_window}; "
+            f"border: 1px solid {t.border_strong}; border-radius: {4 if t.dwm_corner == 3 else 8}px; }}"
         )
-        self.status_lbl.pack(side="left", padx=(0, 8))
+        pad = 10 if t.compact_row else 14
+        self._main_lay.setContentsMargins(pad, 10 if t.compact_row else 12, pad, 8 if t.compact_row else 10)
+        self._main_lay.setSpacing(6 if t.compact_row else 8)
+        self.apps_lay.setSpacing(t.row_gap)
 
-        # Action buttons
-        ctk.CTkButton(
-            header,
-            text="×",
-            width=28,
-            height=28,
-            corner_radius=8,
-            fg_color="transparent",
-            hover_color=T.BG_HOVER,
-            text_color=T.TEXT_SECONDARY,
-            font=T.font(16, "bold"),
-            command=self.hide,
-        ).pack(side="right")
+        self.accent_dot.setStyleSheet(f"background-color: {t.accent}; border-radius: 4px; border: none;")
+        self.title_lbl.setFont(make_font(14 if t.compact_row else 15, QFont.Weight.Bold))
+        self.title_lbl.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
 
-        ctk.CTkButton(
-            header,
-            text="Settings",
-            width=64,
-            height=28,
-            corner_radius=8,
-            fg_color=T.BG_ELEVATED,
-            hover_color=T.BG_HOVER,
-            text_color=T.TEXT_PRIMARY,
-            border_width=1,
-            border_color=T.BORDER_SUBTLE,
-            font=T.font(11, "bold"),
-            command=self._open_settings,
-        ).pack(side="right", padx=(0, 6))
+        self.layout_btn.set_icon("collapse" if self._layout_mode == "drawer" else "expand")
+        self.layout_btn.set_state_style(show_border=False, fg=t.text_secondary)
+        self.settings_btn.set_state_style(show_border=False, fg=t.text_secondary)
+        self.close_btn.set_state_style(show_border=False, fg=t.text_secondary)
 
-        # Compact watchdog quick-controls bar (Pause Watchdog + Session Snooze)
-        ctrl_bar = ctk.CTkFrame(self.container, fg_color="transparent")
-        ctrl_bar.pack(fill="x", padx=14, pady=(0, 6))
-
-        self.pause_wd_btn = ctk.CTkButton(
-            ctrl_bar,
-            text="Pause Watchdog",
-            height=26,
-            corner_radius=7,
-            fg_color=T.BG_ELEVATED,
-            hover_color=T.BG_HOVER,
-            text_color=T.TEXT_SECONDARY,
-            border_width=1,
-            border_color=T.BORDER_SUBTLE,
-            font=T.font(10, "bold"),
-            command=self._on_click_pause_watchdog,
+        self.master_card.refresh_style()
+        self.out_badge.setFont(make_font(9, QFont.Weight.Bold))
+        self.out_badge.setStyleSheet(
+            f"background-color: {t.accent_dim}; color: {t.accent}; "
+            f"border-radius: {max(3, min(5, t.radius_pill // 2))}px; padding: 0px 6px; border: none;"
         )
-        self.pause_wd_btn.pack(side="left", fill="x", expand=True, padx=(0, 5))
+        self.master_name_lbl.setFont(make_font(12, QFont.Weight.DemiBold))
+        self.master_name_lbl.setStyleSheet(f"color: {t.text_primary}; background: transparent; border: none;")
+        self.master_pct_lbl.setFont(make_font(12, QFont.Weight.Bold, mono=True))
+        self._style_master_ui()
 
-        self.snooze_btn = ctk.CTkButton(
-            ctrl_bar,
-            text="Snooze Trigger",
-            height=26,
-            corner_radius=7,
-            fg_color=T.BG_ELEVATED,
-            hover_color=T.BG_HOVER,
-            text_color=T.TEXT_MUTED,
-            border_width=1,
-            border_color=T.BORDER_SUBTLE,
-            font=T.font(10, "bold"),
-            command=self._on_click_snooze,
-        )
-        self.snooze_btn.pack(side="left", fill="x", expand=True, padx=(5, 0))
+        self.apps_hdr_lbl.setFont(make_font(10, QFont.Weight.Bold))
+        self.apps_hdr_lbl.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
+        self.app_count_lbl.setFont(make_font(10, QFont.Weight.Normal))
+        self.app_count_lbl.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
 
-    def _on_click_pause_watchdog(self):
-        if self.on_toggle_watchdog_pause_fn:
-            try:
-                self.on_toggle_watchdog_pause_fn("flyout")
-            except Exception:
-                pass
+        self.empty_card.refresh_style()
+        self.empty_title.setFont(make_font(12, QFont.Weight.DemiBold))
+        self.empty_title.setStyleSheet(f"color: {t.text_secondary}; background: transparent; border: none;")
+        self.empty_sub.setFont(make_font(10, QFont.Weight.Normal))
+        self.empty_sub.setStyleSheet(f"color: {t.text_muted}; background: transparent; border: none;")
+
+        self.footer_div.setStyleSheet(f"background-color: {t.border_subtle}; border: none;")
+        self.hints_lbl.setFont(make_font(10, QFont.Weight.Normal))
+        self.hints_lbl.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
+        self.profile_badge.setFont(make_font(10, QFont.Weight.DemiBold))
+        self.profile_badge.setStyleSheet(f"color: {t.text_secondary}; background: transparent;")
+
+        for row in self._rows.values():
+            row.apply_theme()
+
         self.update_control_buttons(force=True)
         self._update_status_badge()
+        self._update_selection_highlight()
 
-    def _on_click_snooze(self):
-        if self.on_snooze_trigger_fn:
-            try:
-                self.on_snooze_trigger_fn("flyout")
-            except Exception:
-                pass
-        self.update_control_buttons(force=True)
-        self._update_status_badge()
+        if self.isVisible():
+            T.apply_dwm_style(int(self.winId()), t, set_border=False)
+            self._reposition_now(animate=False)
 
-    def update_control_buttons(self, force: bool = False):
-        if not hasattr(self, "pause_wd_btn") or not hasattr(self, "snooze_btn"):
-            return
-        paused = bool(self.is_watchdog_paused_fn()) if self.is_watchdog_paused_fn else False
-        active_trigger = ""
-        snoozed = set()
-        if self.get_snooze_state_fn:
-            try:
-                active_trigger, snoozed = self.get_snooze_state_fn()
-            except Exception:
-                pass
-        sig = (paused, active_trigger, tuple(sorted(snoozed)))
-        if not force and sig == self._last_ctrl_sig:
-            return
-        self._last_ctrl_sig = sig
+    # ------------------------------------------------------------------
+    # Geometry Calculation (Compact Auto-Fit vs Full-Height Side Drawer)
+    # ------------------------------------------------------------------
+    def _compute_geometry(self) -> QRect:
+        area = get_logical_work_area(self)
+        w = self._target_width()
+        t = T.get_theme()
 
-        if paused:
-            self.pause_wd_btn.configure(
-                text="Resume Watchdog",
-                fg_color=T.STATUS_DUCK_BG,
-                hover_color="#3D2D12",
-                text_color=T.STATUS_DUCK,
-                border_color=T.STATUS_DUCK,
-            )
+        if self._layout_mode == "drawer":
+            h = max(320, area.height())
+            x = area.right() - w + 1
+            y = area.top()
+            return QRect(x, y, w, h)
+
+        # Compact auto-fit card above taskbar — compute from real widget hints so nothing clips
+        margins = self._main_lay.contentsMargins()
+        spacing = self._main_lay.spacing()
+        chrome_h = margins.top() + margins.bottom() + spacing * 4 + 28 + 30 + 68 + 18 + 22 + 10
+        n_apps = len(self._active_procs)
+        if n_apps == 0:
+            content_h = max(84, self.empty_card.sizeHint().height()) + 8
         else:
-            self.pause_wd_btn.configure(
-                text="Pause Watchdog",
-                fg_color=T.BG_ELEVATED,
-                hover_color=T.BG_HOVER,
-                text_color=T.TEXT_SECONDARY,
-                border_color=T.BORDER_SUBTLE,
-            )
+            sum_h = 0
+            for proc in self._active_procs:
+                row = self._rows.get(proc)
+                if row is not None:
+                    rh = row.sizeHint().height()
+                    sum_h += max(50 if t.compact_row else 64, rh)
+                else:
+                    sum_h += 56 if t.compact_row else 70
+            content_h = sum_h + max(0, n_apps - 1) * t.row_gap + 10
 
-        if active_trigger:
-            short_name = format_app_name(active_trigger)
-            if len(short_name) > 12:
-                short_name = short_name[:11] + "…"
-            self.snooze_btn.configure(
-                text=f"Snooze {short_name}",
-                fg_color=T.ACCENT_DIM,
-                hover_color="#1D4058",
-                text_color=T.ACCENT,
-                border_color=T.ACCENT,
-            )
-        elif snoozed:
-            cnt = len(snoozed)
-            self.snooze_btn.configure(
-                text=f"Clear Snooze ({cnt})",
-                fg_color=T.STATUS_DUCK_BG,
-                hover_color="#3D2D12",
-                text_color=T.STATUS_DUCK,
-                border_color=T.STATUS_DUCK,
-            )
+        max_h = min(self.COMPACT_MAX_H, max(self.COMPACT_MIN_H, area.height() - 28))
+        h = max(self.COMPACT_MIN_H, min(max_h, chrome_h + content_h))
+        margin = 12
+        x = area.right() - w - margin + 1
+        y = area.bottom() - h - margin + 1
+        return QRect(x, y, w, h)
+
+    def _reposition_now(self, animate: bool = False) -> None:
+        target = self._compute_geometry()
+        self.setFixedWidth(target.width())
+        if not animate:
+            self.setGeometry(target)
+            return
+        self.resize(target.size())
+        self._pos_anim.stop()
+        self._pos_anim.setStartValue(self.pos())
+        self._pos_anim.setEndValue(target.topLeft())
+        self._pos_anim.setDuration(150)
+        self._pos_anim.start()
+
+    # ------------------------------------------------------------------
+    # Show / Hide / Toggle with 60fps Animations
+    # ------------------------------------------------------------------
+    def was_just_hidden(self, grace: float = 0.22) -> bool:
+        return (time.monotonic() - self._last_hidden_at) < grace
+
+    def is_flyout_visible(self) -> bool:
+        return self._visible and not self._hiding
+
+    def toggle(self) -> None:
+        if self.is_flyout_visible():
+            self.hide_flyout()
         else:
-            self.snooze_btn.configure(
-                text="Snooze Trigger",
-                fg_color=T.BG_ELEVATED,
-                hover_color=T.BG_HOVER,
-                text_color=T.TEXT_MUTED,
-                border_color=T.BORDER_SUBTLE,
-            )
+            self.show_flyout()
 
-    def _build_master_card(self):
-        self.master_frame = ctk.CTkFrame(
-            self.container,
-            fg_color=T.BG_SURFACE,
-            border_width=1,
-            border_color=T.BORDER_SUBTLE,
-            corner_radius=11,
-        )
-        self.master_frame.pack(fill="x", padx=14, pady=(2, 8))
+    def show_flyout(self) -> None:
+        self._hiding = False
+        self._hide_anim.stop()
+        self._show_group.stop()
+        self._visible = True
 
-        top = ctk.CTkFrame(self.master_frame, fg_color="transparent")
-        top.pack(fill="x", padx=12, pady=(10, 4))
+        # Frame 0: instant populate from cached snapshot (0ms, zero COM wait!)
+        master_dict, sessions_list = self.worker.get_snapshot()
+        self._sync_status_and_controls(force=True)
+        self._apply_snapshot(master_dict, sessions_list, allow_reorder=True)
 
-        badge = ctk.CTkFrame(
-            top,
-            fg_color=T.ACCENT_DIM,
-            corner_radius=6,
-            height=20,
-        )
-        badge.pack(side="left", padx=(0, 8))
-        ctk.CTkLabel(
-            badge,
-            text="OUT",
-            font=T.font(9, "bold"),
-            text_color=T.ACCENT,
-        ).pack(padx=6, pady=1)
+        target = self._compute_geometry()
+        offset = QPoint(18, 0) if self._layout_mode == "drawer" else QPoint(0, 14)
+        start_pos = target.topLeft() + offset
 
-        self.master_name_lbl = ctk.CTkLabel(
-            top,
-            text="Master Output",
-            font=T.font(12, "bold"),
-            text_color=T.TEXT_PRIMARY,
-            anchor="w",
-        )
-        self.master_name_lbl.pack(side="left", fill="x", expand=True)
+        self.setFixedWidth(target.width())
+        self.resize(target.size())
+        self.move(start_pos)
+        self.setWindowOpacity(0.0)
+        self.show()
+        T.apply_dwm_style(int(self.winId()), T.get_theme(), set_border=False)
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
 
-        self.master_pct_lbl = ctk.CTkLabel(
-            top,
-            text="100%",
-            font=("Consolas", 12, "bold"),
-            text_color=T.ACCENT,
-            width=44,
-            anchor="e",
-        )
-        self.master_pct_lbl.pack(side="right")
+        self._pos_anim.setStartValue(start_pos)
+        self._pos_anim.setEndValue(target.topLeft())
+        self._opacity_anim.setStartValue(0.0)
+        self._opacity_anim.setEndValue(1.0)
+        self._show_group.start()
 
-        ctrl_row = ctk.CTkFrame(self.master_frame, fg_color="transparent")
-        ctrl_row.pack(fill="x", padx=12, pady=(0, 10))
+        # Activate live background polling (30Hz peaks + async full session sync)
+        self.worker.set_active(True)
+        self._last_ballistic_ts = time.monotonic()
+        self._ballistics_timer.start()
+        self._status_timer.start()
 
-        self.master_mute_btn = ctk.CTkButton(
-            ctrl_row,
-            text="Mute",
-            width=54,
-            height=24,
-            corner_radius=6,
-            font=T.font(10, "bold"),
-            fg_color=T.BG_ELEVATED,
-            hover_color=T.BG_HOVER,
-            text_color=T.TEXT_SECONDARY,
-            border_width=1,
-            border_color=T.BORDER_SUBTLE,
-            command=self._toggle_master_mute,
-        )
-        self.master_mute_btn.pack(side="left", padx=(0, 10))
+    def hide_flyout(self, immediate: bool = False) -> None:
+        if not self._visible and not self.isVisible():
+            return
+        self._visible = False
+        self._hiding = True
+        self._last_hidden_at = time.monotonic()
+        self._ballistics_timer.stop()
+        self._status_timer.stop()
+        self.scroll.stop_scroll_anim()
+        self.worker.set_active(False)
+        self._show_group.stop()
 
-        self.master_slider = ctk.CTkSlider(
-            ctrl_row,
-            from_=0.0,
-            to=1.0,
-            number_of_steps=100,
-            height=16,
-            fg_color=T.BG_SUNKEN,
-            progress_color=T.ACCENT,
-            button_color=T.TEXT_PRIMARY,
-            button_hover_color=T.ACCENT,
-            button_length=14,
-            command=self._on_master_slider,
-        )
-        self.master_slider.pack(side="left", fill="x", expand=True)
-        self._bind_wheel_zone(self.master_slider, "__master__")
-        self._bind_wheel_zone(self.master_pct_lbl, "__master__")
+        if immediate:
+            self._hide_anim.stop()
+            self._finish_hide()
+            return
 
-    def _build_apps_section(self):
-        sec_row = ctk.CTkFrame(self.container, fg_color="transparent")
-        sec_row.pack(fill="x", padx=16, pady=(2, 4))
+        self._hide_anim.stop()
+        self._hide_anim.setStartValue(self.windowOpacity())
+        self._hide_anim.setEndValue(0.0)
+        self._hide_anim.start()
 
-        ctk.CTkLabel(
-            sec_row,
-            text="APPLICATIONS",
-            font=T.font(10, "bold"),
-            text_color=T.TEXT_MUTED,
-        ).pack(side="left")
+    def _finish_hide(self) -> None:
+        self._hiding = False
+        self.hide()
+        self.setWindowOpacity(1.0)
 
-        self.app_count_lbl = ctk.CTkLabel(
-            sec_row,
-            text="0 active",
-            font=T.font(10),
-            text_color=T.TEXT_MUTED,
-        )
-        self.app_count_lbl.pack(side="right")
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.ActivationChange and self._visible and not self._hiding:
+            if not self.isActiveWindow():
+                self.hide_flyout()
+        super().changeEvent(event)
 
-        self.apps_scroll = ctk.CTkScrollableFrame(
-            self.container,
-            fg_color="transparent",
-            scrollbar_button_color=T.BG_HOVER,
-            scrollbar_button_hover_color=T.BORDER_STRONG,
-            height=200,
-        )
-        self.apps_scroll.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+    # ------------------------------------------------------------------
+    # Data & Worker Signal Handlers
+    # ------------------------------------------------------------------
+    def _on_sessions_ready(self, master_dict: dict, sessions_list: list) -> None:
+        if not self._visible or self._hiding:
+            return
+        if self._any_dragging:
+            self._pending_sessions_cache = (master_dict, sessions_list)
+            return
+        self._apply_snapshot(master_dict, sessions_list, allow_reorder=True)
+        if self._layout_mode == "compact":
+            target = self._compute_geometry()
+            if abs(target.height() - self.height()) > 2:
+                self.resize(target.size())
+                self.move(target.topLeft())
 
-    def _build_footer(self):
-        divider = ctk.CTkFrame(self.container, height=1, fg_color=T.BORDER_SUBTLE)
-        divider.pack(fill="x", padx=14, pady=(2, 0))
+    def _on_peaks_ready(self, peaks: dict, master_peak: float) -> None:
+        if not self._visible or self._hiding:
+            return
+        self.master_slider.set_peak(0.0 if self._master_mute else master_peak)
+        live_map = self.get_live_fn() if self.get_live_fn else {}
+        for proc_name in self._active_procs:
+            row = self._rows.get(proc_name)
+            if not row:
+                continue
+            p = float(peaks.get(proc_name, 0.0))
+            live_entry = live_map.get(proc_name)
+            is_playing = bool(live_entry.get("is_playing", False)) if isinstance(live_entry, dict) else bool(live_entry)
+            if p > self.audio_threshold:
+                is_playing = True
+            row.set_peak(p, is_playing)
+        if not self._ballistics_timer.isActive():
+            self._last_ballistic_ts = time.monotonic()
+            self._ballistics_timer.start()
 
-        footer = ctk.CTkFrame(self.container, fg_color="transparent")
-        footer.pack(fill="x", padx=14, pady=(6, 10))
+    def _tick_ballistics(self) -> None:
+        if not self._visible or self._hiding:
+            self._ballistics_timer.stop()
+            return
+        now = time.monotonic()
+        dt = max(0.008, min(0.08, now - self._last_ballistic_ts))
+        self._last_ballistic_ts = now
+        any_active = self.master_slider.tick_ballistics(dt)
+        for proc_name in self._active_procs:
+            row = self._rows.get(proc_name)
+            if row and row.slider.tick_ballistics(dt):
+                any_active = True
+        # Stop timer automatically when all audio is silent -> 0% CPU!
+        if not any_active:
+            self._ballistics_timer.stop()
 
-        ctk.CTkLabel(
-            footer,
-            text="↑↓ Nav  ·  ←→ Vol  ·  M Mute  ·  P Pin  ·  R Role  ·  Esc",
-            font=T.font(10),
-            text_color=T.TEXT_MUTED,
-        ).pack(side="left")
+    def _on_master_external(self, vol: float, muted: bool) -> None:
+        if not self._visible or self.master_slider.is_dragging():
+            return
+        self._master_vol = vol
+        self._master_mute = muted
+        self._style_master_ui()
 
-        self.profile_badge = ctk.CTkLabel(
-            footer,
-            text="Default",
-            font=T.font(10, "bold"),
-            text_color=T.TEXT_SECONDARY,
-        )
-        self.profile_badge.pack(side="right")
+    def _on_app_external(self, proc_name: str, vol: float, muted: bool) -> None:
+        if not self._visible:
+            return
+        row = self._rows.get(proc_name)
+        if row:
+            row.set_external_state(vol, muted)
 
+    def _on_icon_ready(self, exe_path: str, qimg: QImage) -> None:
+        for row in self._rows.values():
+            row.set_icon_if_match(exe_path, qimg)
+
+    def _set_dragging(self, dragging: bool) -> None:
+        self._any_dragging = dragging
+        if not dragging and self._pending_sessions_cache is not None:
+            m, s = self._pending_sessions_cache
+            self._pending_sessions_cache = None
+            self._apply_snapshot(m, s, allow_reorder=True)
+
+    # ------------------------------------------------------------------
+    # State Diff & Row Pooling
+    # ------------------------------------------------------------------
     def _get_role_label(self, proc_name: str) -> str:
         with self.config_lock:
             curr_name = self.config_ref.get("current_profile", "Default")
             profile = self.config_ref.get("profiles", {}).get(curr_name, {})
-            if proc_name == profile.get("main_source"):
+            if proc_name == (profile.get("main_source") or "").lower():
                 return "Main Source"
             role = profile.get("app_roles", {}).get(proc_name)
         if role == "pause":
@@ -1072,350 +1152,14 @@ class QuickMixerFlyout(ctk.CTkToplevel):
             return "Ignore"
         return "Default"
 
-    def _update_status_badge(self):
-        raw = self.get_status_fn() if self.get_status_fn is not None else "Idle"
-        if raw != self._last_status_raw:
-            self._last_status_raw = raw
-            dot_color, bg_color, label = T.status_style(raw)
-            if len(label) > 18:
-                label = label[:16] + "…"
-            self.status_pill.configure(fg_color=bg_color)
-            self.status_dot.configure(fg_color=dot_color)
-            self.status_lbl.configure(text=label, text_color=dot_color)
+    def _apply_snapshot(self, master_dict: dict, sessions_list: list, allow_reorder: bool = True) -> None:
+        # Update master card
+        if not self.master_slider.is_dragging():
+            self._master_vol = float(master_dict.get("volume", self._master_vol))
+            self._master_mute = bool(master_dict.get("muted", self._master_mute))
+        self._master_name = master_dict.get("name") or "Master Output"
+        self._style_master_ui()
 
-        with self.config_lock:
-            prof_name = self.config_ref.get("current_profile", "Default")
-        if self.profile_badge.cget("text") != prof_name:
-            self.profile_badge.configure(text=prof_name)
-        self.update_control_buttons()
-
-    def _ensure_full_height_geometry(self):
-        _, work_top, work_right, work_bottom = get_work_area()
-        height = max(240, work_bottom - work_top)
-        x = work_right - self.WIDTH
-        y = work_top
-        geom = f"{self.WIDTH}x{height}+{x}+{y}"
-        if self._geometry_set != geom:
-            self.geometry(geom)
-            self._geometry_set = geom
-
-    def _open_settings(self):
-        self.hide()
-        if self.open_settings_fn:
-            self.open_settings_fn()
-
-    def _on_focus_out(self, event=None):
-        if not self._visible:
-            return
-        if self._focus_out_job is not None:
-            self.after_cancel(self._focus_out_job)
-        self._focus_out_job = self.after(140, self._check_hide_on_blur)
-
-    def _check_hide_on_blur(self):
-        self._focus_out_job = None
-        if not self._visible:
-            return
-        try:
-            focused = self.focus_get()
-            if focused is None:
-                self.hide()
-        except Exception:
-            self.hide()
-
-    def toggle(self):
-        if self._visible:
-            self.hide()
-        else:
-            self.show()
-
-    def show(self):
-        self._ensure_full_height_geometry()
-        self._visible = True
-        # Reveal atomically so rows never paint in one-by-one.
-        # Populate immediately from cached LIVE_SESSIONS_CACHE & COM handles
-        # without blocking the UI thread on GetAllSessions() / GetSpeakers().
-        try:
-            self.attributes("-alpha", 0.0)
-        except Exception:
-            pass
-        self.deiconify()
-        self.refresh_sessions(use_cache_only=True)
-        self.update_idletasks()
-        try:
-            self.attributes("-alpha", 1.0)
-        except Exception:
-            pass
-        self.lift()
-        self.focus_force()
-        self._schedule_meter_poll()
-        # Sync all non-expired Windows sessions (including inactive/silent apps)
-        # shortly after reveal so Frame 0 stays instant while matching Windows Volume Mixer.
-        if self._post_show_refresh_job is not None:
-            try:
-                self.after_cancel(self._post_show_refresh_job)
-            except Exception:
-                pass
-        self._post_show_refresh_job = self.after(15, self._post_show_refresh)
-
-    def _post_show_refresh(self):
-        self._post_show_refresh_job = None
-        if self._visible:
-            self.refresh_sessions(use_cache_only=False)
-
-    def hide(self):
-        self._visible = False
-        if self._focus_out_job is not None:
-            self.after_cancel(self._focus_out_job)
-            self._focus_out_job = None
-        if self._meter_poll_job is not None:
-            self.after_cancel(self._meter_poll_job)
-            self._meter_poll_job = None
-        if self._post_show_refresh_job is not None:
-            self.after_cancel(self._post_show_refresh_job)
-            self._post_show_refresh_job = None
-        self.withdraw()
-
-    def _schedule_meter_poll(self):
-        if self._meter_poll_job is not None:
-            try:
-                self.after_cancel(self._meter_poll_job)
-            except Exception:
-                pass
-            self._meter_poll_job = None
-        if self._visible:
-            self._meter_poll_job = self.after(120, self._poll_meters)
-
-    def _poll_meters(self):
-        self._meter_poll_job = None
-        if not self._visible or not self.winfo_viewable():
-            return
-        try:
-            self._update_status_badge()
-            now = time.monotonic()
-            if (now - self._last_device_check) >= 1.0:
-                self._last_device_check = now
-                cur_id = self._get_current_playback_id()
-                if cur_id is not None and cur_id != self._master_dev_id:
-                    self.refresh_sessions()
-                    self._schedule_meter_poll()
-                    return
-            live_map = self.get_live_fn() if self.get_live_fn else {}
-            for proc_name in list(self._active_procs):
-                row_data = self._app_rows.get(proc_name)
-                if not row_data:
-                    continue
-                live = live_map.get(proc_name)
-                if isinstance(live, dict):
-                    is_playing = bool(live.get("is_playing", False))
-                    peak = float(live.get("peak", 0.0))
-                else:
-                    is_playing = bool(live)
-                    peak = 0.0
-                if row_data["playing"] != is_playing:
-                    row_data["playing"] = is_playing
-                    row_data["live_dot"].configure(
-                        text_color=T.STATUS_IDLE if is_playing else T.BORDER_STRONG
-                    )
-                self._draw_peak_meter(row_data, peak)
-        except Exception:
-            pass
-        self._schedule_meter_poll()
-
-    def _draw_peak_meter(self, row_data: dict, peak: float, force: bool = False):
-        if not self._visible or (not force and not self.winfo_viewable()):
-            return
-        peak = max(0.0, min(1.0, float(peak)))
-        cached = row_data.get("peak", 0.0)
-        if not force:
-            if peak == 0.0 and cached == 0.0:
-                return
-            if peak != 0.0 and abs(peak - cached) <= 0.02:
-                return
-        row_data["peak"] = peak
-        canvas = row_data.get("meter_canvas")
-        if canvas is None:
-            return
-        try:
-            w = canvas.winfo_width()
-            if w <= 1:
-                w = 240
-            h = 3
-            bar_id = row_data.get("meter_bar_id")
-            if peak <= 0.01:
-                color = T.METER_IDLE
-                fill_w = 0
-            elif peak >= 0.70:
-                color = T.METER_PEAK
-                fill_w = max(2, int(round(w * peak)))
-            else:
-                color = T.METER_LOW
-                fill_w = max(2, int(round(w * peak)))
-            if bar_id is None:
-                row_data["meter_bar_id"] = canvas.create_rectangle(0, 0, fill_w, h, fill=color, outline="")
-            else:
-                canvas.coords(bar_id, 0, 0, fill_w, h)
-                canvas.itemconfigure(bar_id, fill=color)
-        except Exception:
-            pass
-
-    def _get_current_playback_id(self):
-        if self._device_enumerator is None:
-            try:
-                self._device_enumerator = AudioUtilities.GetDeviceEnumerator()
-            except Exception:
-                self._device_enumerator = None
-                return None
-        dev_id = _get_default_playback_id(self._device_enumerator)
-        if dev_id is None:
-            # Enumerator handle may be stale; retry once with a fresh enumerator
-            try:
-                self._device_enumerator = AudioUtilities.GetDeviceEnumerator()
-                dev_id = _get_default_playback_id(self._device_enumerator)
-            except Exception:
-                self._device_enumerator = None
-        return dev_id
-
-    def _ensure_master_ctrl(self, force_refresh: bool = False):
-        cur_id = self._get_current_playback_id()
-        device_changed = cur_id is not None and cur_id != self._master_dev_id
-        if self._master_ctrl is None or force_refresh or device_changed:
-            vol_iface, dev_name, dev_id = _get_master_endpoint()
-            self._master_ctrl = vol_iface
-            self._master_dev_name = dev_name
-            self._master_dev_id = dev_id if dev_id is not None else cur_id
-            if vol_iface:
-                try:
-                    self._master_vol = float(vol_iface.GetMasterVolumeLevelScalar())
-                    self._master_mute = bool(vol_iface.GetMute())
-                except Exception:
-                    pass
-            self._apply_master_ui(self._master_dev_name, self._master_vol, self._master_mute)
-        return self._master_ctrl
-
-    def _ensure_session_ctrls(self, proc_name: str, force_refresh: bool = False):
-        ctrls = self._session_ctrls.get(proc_name)
-        if ctrls and not force_refresh:
-            return ctrls
-        # Re-enumerate once to refresh expired/missing handles
-        fresh = _get_grouped_render_sessions()
-        self._session_ctrls = {item["proc_name"]: item["ctrls"] for item in fresh}
-        self._session_vols = {item["proc_name"]: (item["volume"], item["muted"]) for item in fresh}
-        for item in fresh:
-            r = self._app_rows.get(item["proc_name"])
-            if r is not None:
-                r["ctrls"] = item["ctrls"]
-        return self._session_ctrls.get(proc_name, [])
-
-    def _build_sessions_from_live_cache(
-        self,
-        live_map: dict,
-        main_source: str,
-        app_roles: dict,
-        hidden_processes=None,
-    ):
-        """Build smart-sorted session items from LIVE_SESSIONS_CACHE and cached sessions without COM enumeration."""
-        ms_low = (main_source or "").lower()
-        always_hidden = {"audiodg.exe", "system", "idle"}
-        extra_hidden = {str(p).strip().lower() for p in (hidden_processes or ()) if str(p).strip()}
-        seen_procs = set()
-        items = []
-
-        # Include both actively tracked live sessions and previously cached non-expired
-        # (e.g. inactive/silent) sessions so idle apps don't disappear on Frame 0.
-        all_candidates = list(live_map.keys()) + list(self._session_ctrls.keys())
-        for proc_name in all_candidates:
-            proc_low = (proc_name or "").lower()
-            if not proc_low or proc_low in seen_procs or proc_low in always_hidden:
-                continue
-            seen_procs.add(proc_low)
-            if proc_low in extra_hidden and proc_low != ms_low:
-                continue
-            live_entry = live_map.get(proc_name) or live_map.get(proc_low)
-            exe_path = live_entry.get("exe_path", "") if isinstance(live_entry, dict) else ""
-            if not exe_path:
-                exe_path = self._session_exes.get(proc_low, "")
-            cached_vol, cached_mute = self._session_vols.get(proc_low, (1.0, False))
-            items.append({
-                "proc_name": proc_low,
-                "exe_path": exe_path,
-                "display_name": format_app_name(proc_low),
-                "volume": float(cached_vol),
-                "muted": bool(cached_mute),
-                "ctrls": self._session_ctrls.get(proc_low, []),
-            })
-
-        def _sort_key(item):
-            proc = item["proc_name"]
-            if proc == ms_low:
-                tier = 0
-            else:
-                live = live_map.get(proc)
-                if isinstance(live, dict):
-                    is_playing = bool(live.get("is_playing", False))
-                    peak = float(live.get("peak", 0.0))
-                else:
-                    is_playing = bool(live)
-                    peak = 0.0
-                if is_playing or peak > self.audio_threshold:
-                    tier = 1
-                elif proc in app_roles:
-                    tier = 2
-                else:
-                    tier = 3
-            return (tier, item["display_name"].lower())
-
-        return sorted(items, key=_sort_key)
-
-    def _apply_master_ui(self, dev_name: str, m_vol: float, m_mute: bool):
-        short_name = dev_name if len(dev_name) <= 28 else dev_name[:26] + "…"
-        if short_name != self._last_master_name:
-            self.master_name_lbl.configure(text=short_name)
-            self._last_master_name = short_name
-        if abs(self.master_slider.get() - m_vol) > 0.005:
-            self.master_slider.set(m_vol)
-        m_pct = f"{int(round(m_vol * 100))}%"
-        if self.master_pct_lbl.cget("text") != m_pct:
-            self.master_pct_lbl.configure(text=m_pct)
-        m_color = T.DANGER if m_mute else T.ACCENT
-        if self.master_pct_lbl.cget("text_color") != m_color:
-            self.master_pct_lbl.configure(text_color=m_color)
-        self._style_mute_btn(self.master_mute_btn, m_mute)
-
-    def refresh_sessions(self, use_cache_only: bool = False):
-        # Update status header
-        self._update_status_badge()
-
-        # Master device: reuse cached handle/values only if default playback device hasn't changed
-        self._last_device_check = time.monotonic()
-        if use_cache_only and self._com_cache_initialized:
-            cur_id = self._get_current_playback_id()
-            if cur_id is not None and cur_id != self._master_dev_id:
-                use_cache_only = False
-                self._master_ctrl = None
-                self._session_ctrls.clear()
-
-        if use_cache_only and self._com_cache_initialized:
-            if self._master_ctrl:
-                try:
-                    self._master_vol = float(self._master_ctrl.GetMasterVolumeLevelScalar())
-                    self._master_mute = bool(self._master_ctrl.GetMute())
-                except Exception:
-                    self._master_ctrl = None
-            self._apply_master_ui(self._master_dev_name, self._master_vol, self._master_mute)
-        else:
-            vol_iface, dev_name, dev_id = _get_master_endpoint()
-            self._master_ctrl = vol_iface
-            self._master_dev_name = dev_name
-            self._master_dev_id = dev_id
-            if vol_iface:
-                try:
-                    self._master_vol = float(vol_iface.GetMasterVolumeLevelScalar())
-                    self._master_mute = bool(vol_iface.GetMute())
-                except Exception:
-                    pass
-            self._apply_master_ui(self._master_dev_name, self._master_vol, self._master_mute)
-
-        # Diff/update app rows in place with smart sorting
         with self.config_lock:
             curr_name = self.config_ref.get("current_profile", "Default")
             profile = self.config_ref.get("profiles", {}).get(curr_name, {})
@@ -1423,370 +1167,241 @@ class QuickMixerFlyout(ctk.CTkToplevel):
             app_roles = dict(profile.get("app_roles", {}))
             pinned_vols = dict(self.config_ref.get("pinned_start_volumes", {}))
             hide_ignored = bool(self.config_ref.get("hide_ignored_in_flyout", False))
-            hidden_procs = (
-                list(self.config_ref.get("ignored_processes", []))
-                if hide_ignored
-                else None
-            )
+            hidden_procs = {str(p).strip().lower() for p in self.config_ref.get("ignored_processes", [])} if hide_ignored else set()
 
         live_map = self.get_live_fn() if self.get_live_fn else {}
-        if use_cache_only and self._com_cache_initialized:
-            sessions = self._build_sessions_from_live_cache(
-                live_map=live_map,
-                main_source=main_source,
-                app_roles=app_roles,
-                hidden_processes=hidden_procs,
-            )
-            # Refresh cached volume/mute values from already-held COM handles if present
-            for item in sessions:
-                ctrls = item["ctrls"]
-                if ctrls:
-                    try:
-                        vol = float(ctrls[0].GetMasterVolume())
-                        muted = bool(ctrls[0].GetMute())
-                        item["volume"] = vol
-                        item["muted"] = muted
-                        self._session_vols[item["proc_name"]] = (vol, muted)
-                    except Exception:
-                        item["ctrls"] = []
-                        self._session_ctrls.pop(item["proc_name"], None)
-        else:
-            sessions = _get_grouped_render_sessions(
-                main_source=main_source,
-                app_roles=app_roles,
-                live_map=live_map,
-                audio_threshold=self.audio_threshold,
-                hidden_processes=hidden_procs,
-            )
-            self._session_ctrls = {item["proc_name"]: item["ctrls"] for item in sessions}
-            self._session_vols = {item["proc_name"]: (item["volume"], item["muted"]) for item in sessions}
-            self._session_exes = {item["proc_name"]: item.get("exe_path", "") for item in sessions}
-            self._com_cache_initialized = True
 
-        active_procs = {item["proc_name"] for item in sessions}
+        # Filter hidden processes (always keep main_source visible)
+        filtered = [
+            item for item in sessions_list
+            if item["proc_name"] == main_source or item["proc_name"] not in hidden_procs
+        ]
+
+        # Smart sort: Main Source -> Playing -> Explicit Role -> Idle
+        def _sort_key(item):
+            proc = item["proc_name"]
+            if proc == main_source:
+                tier = 0
+            else:
+                live = live_map.get(proc)
+                is_play = bool(live.get("is_playing", False)) if isinstance(live, dict) else bool(live)
+                peak = float(live.get("peak", 0.0)) if isinstance(live, dict) else 0.0
+                if is_play or peak > self.audio_threshold:
+                    tier = 1
+                elif proc in app_roles:
+                    tier = 2
+                else:
+                    tier = 3
+            return (tier, item["display_name"].lower())
+
+        sorted_items = sorted(filtered, key=_sort_key)
+        active_procs = {item["proc_name"] for item in sorted_items}
         self._active_procs = active_procs
 
-        count_text = f"{len(sessions)} app" if len(sessions) == 1 else f"{len(sessions)} apps"
-        if self.app_count_lbl.cget("text") != count_text:
-            self.app_count_lbl.configure(text=count_text)
+        self.app_count_lbl.setText("1 app" if len(sorted_items) == 1 else f"{len(sorted_items)} apps")
 
-        # Hide (do not destroy) pooled rows for apps that exited so they can be reused instantly
-        for proc_name, row_data in self._app_rows.items():
-            if proc_name not in active_procs:
-                try:
-                    row_data["frame"].pack_forget()
-                except Exception:
-                    pass
+        # Hide exited pooled rows without destroying them
+        for proc, row in self._rows.items():
+            if proc not in active_procs:
+                row.hide()
 
-        if not sessions:
-            if self._empty_frame is None:
-                self._empty_frame = ctk.CTkFrame(
-                    self.apps_scroll,
-                    fg_color=T.BG_SURFACE,
-                    border_width=1,
-                    border_color=T.BORDER_SUBTLE,
-                    corner_radius=10,
-                )
-                self._empty_frame.pack(fill="x", padx=4, pady=12)
-                ctk.CTkLabel(
-                    self._empty_frame,
-                    text="No active audio apps",
-                    font=T.font(12, "bold"),
-                    text_color=T.TEXT_SECONDARY,
-                ).pack(pady=(16, 2))
-                ctk.CTkLabel(
-                    self._empty_frame,
-                    text="Start playing audio in an app to control it here.",
-                    font=T.font(10),
-                    text_color=T.TEXT_MUTED,
-                ).pack(pady=(0, 16))
+        if not sorted_items:
+            self.empty_card.show()
             self._row_order = ["__master__"]
             self._packed_order = []
             self._selected_idx = 0
             self._update_selection_highlight()
             return
-        elif self._empty_frame is not None:
-            try:
-                self._empty_frame.destroy()
-            except Exception:
-                pass
-            self._empty_frame = None
+        self.empty_card.hide()
 
-        self._row_order = ["__master__"]
-        new_proc_order = []
+        new_order = []
+        for item in sorted_items:
+            proc = item["proc_name"]
+            new_order.append(proc)
+            role_label = self._get_role_label(proc)
+            live = live_map.get(proc)
+            is_play = bool(live.get("is_playing", False)) if isinstance(live, dict) else bool(live)
+            pin_val = pinned_vols.get(proc) if proc in pinned_vols else None
 
-        for item in sessions:
-            proc_name = item["proc_name"]
-            self._row_order.append(proc_name)
-            new_proc_order.append(proc_name)
-            role_label = self._get_role_label(proc_name)
-            r_meta = T.role_style(role_label)
-            live_entry = live_map.get(proc_name)
-            if isinstance(live_entry, dict):
-                is_playing = bool(live_entry.get("is_playing", False))
-                peak = float(live_entry.get("peak", 0.0))
-            else:
-                is_playing = bool(live_entry)
-                peak = 0.0
-
-            if proc_name in self._app_rows:
-                row_data = self._app_rows[proc_name]
-                row_data["ctrls"] = item["ctrls"]
-                vol = item["volume"]
-                muted = item["muted"]
-                pin_val = pinned_vols.get(proc_name) if proc_name in pinned_vols else None
-
-                if abs(row_data["vol"] - vol) > 0.005:
-                    row_data["vol"] = vol
-                    row_data["slider"].set(vol)
-                pct_text = f"{int(round(vol * 100))}%"
-                if row_data["pct_text"] != pct_text:
-                    row_data["pct_text"] = pct_text
-                    row_data["pct_lbl"].configure(text=pct_text)
-                if row_data["muted"] != muted:
-                    row_data["muted"] = muted
-                    row_data["pct_lbl"].configure(
-                        text_color=T.DANGER if muted else T.TEXT_PRIMARY
-                    )
-                    row_data["slider"].configure(
-                        progress_color=T.STATUS_IGNORE if muted else T.ACCENT
-                    )
-                    self._style_mute_btn(row_data["mute_btn"], muted)
-                if row_data["playing"] != is_playing:
-                    row_data["playing"] = is_playing
-                    row_data["live_dot"].configure(
-                        text_color=T.STATUS_IDLE if is_playing else T.BORDER_STRONG
-                    )
-                if row_data["role_short"] != r_meta["short"]:
-                    row_data["role_short"] = r_meta["short"]
-                    row_data["role_lbl"].configure(
-                        text=r_meta["short"],
-                        text_color=r_meta["fg"],
-                        cursor="arrow" if role_label == "Main Source" else "hand2",
-                    )
-                if row_data["pin_val"] != pin_val:
-                    row_data["pin_val"] = pin_val
-                    self._style_pin_btn(row_data["pin_btn"], pin_val is not None, pin_val)
-                self._draw_peak_meter(row_data, peak)
-                continue
-
-            # Lightweight single-frame grid row (far fewer CTk canvases -> instant draw)
-            row = ctk.CTkFrame(
-                self.apps_scroll,
-                fg_color=T.BG_SURFACE,
-                border_width=0,
-                corner_radius=10,
+            row = self._rows.get(proc)
+            if row is None:
+                row = _MixerAppRow(proc, item["display_name"], item.get("exe_path", ""), self.apps_host)
+                row.volume_edited.connect(self._on_app_slider)
+                row.mute_clicked.connect(self._toggle_app_mute)
+                row.pin_clicked.connect(self._toggle_pin)
+                row.role_clicked.connect(self._cycle_role)
+                row.drag_state_changed.connect(self._set_dragging)
+                self._rows[proc] = row
+                self.apps_lay.insertWidget(self.apps_lay.count() - 1, row)
+            row.update_data(
+                exe_path=item.get("exe_path", ""),
+                vol=float(item["volume"]),
+                muted=bool(item["muted"]),
+                is_playing=is_play,
+                role_label=role_label,
+                pin_val=pin_val,
             )
-            row.pack(fill="x", pady=3, padx=2)
-            row.grid_columnconfigure(2, weight=1)
+            row.show()
 
-            live_dot = ctk.CTkLabel(
-                row,
-                text="●",
-                font=T.font(8),
-                text_color=T.STATUS_IDLE if is_playing else T.BORDER_STRONG,
-                width=12,
-            )
-            live_dot.grid(row=0, column=0, padx=(10, 2), pady=(8, 2), sticky="w")
+        if allow_reorder and new_order != self._packed_order:
+            # Re-insert in exact sorted order before the trailing stretch
+            for idx, proc in enumerate(new_order):
+                row = self._rows[proc]
+                self.apps_lay.insertWidget(idx, row)
+            self._packed_order = list(new_order)
 
-            app_icon = get_app_icon(proc_name, item.get("exe_path", ""), size=18)
-            if app_icon is not None:
-                ctk.CTkLabel(row, text="", image=app_icon, width=20).grid(
-                    row=0, column=1, padx=(0, 6), pady=(8, 2), sticky="w"
-                )
-
-            name_text = item["display_name"]
-            if len(name_text) > 16:
-                name_text = name_text[:15] + "…"
-            ctk.CTkLabel(
-                row,
-                text=name_text,
-                font=T.font(12, "bold"),
-                text_color=T.TEXT_PRIMARY,
-                anchor="w",
-            ).grid(row=0, column=2, pady=(8, 2), sticky="w")
-
-            role_lbl = ctk.CTkLabel(
-                row,
-                text=r_meta["short"],
-                font=T.font(8, "bold"),
-                text_color=r_meta["fg"],
-                cursor="arrow" if role_label == "Main Source" else "hand2",
-            )
-            role_lbl.grid(row=0, column=3, padx=(6, 4), pady=(8, 2), sticky="e")
-            role_lbl.bind("<Button-1>", lambda e, p=proc_name: self._cycle_role(p))
-
-            pin_val = pinned_vols.get(proc_name) if proc_name in pinned_vols else None
-            pin_btn = ctk.CTkButton(
-                row,
-                text="",
-                width=62,
-                height=20,
-                corner_radius=5,
-                font=T.font(9, "bold"),
-                command=lambda p=proc_name: self._toggle_pin(p),
-            )
-            pin_btn.grid(row=0, column=4, padx=(2, 6), pady=(8, 2), sticky="e")
-
-            pct_text = f"{int(round(item['volume'] * 100))}%"
-            pct_lbl = ctk.CTkLabel(
-                row,
-                text=pct_text,
-                font=("Consolas", 11, "bold"),
-                text_color=T.DANGER if item["muted"] else T.TEXT_PRIMARY,
-                width=38,
-                anchor="e",
-            )
-            pct_lbl.grid(row=0, column=5, padx=(0, 10), pady=(8, 2), sticky="e")
-
-            mute_btn = ctk.CTkButton(
-                row,
-                text="",
-                width=50,
-                height=22,
-                corner_radius=6,
-                font=T.font(10, "bold"),
-                command=lambda p=proc_name: self._toggle_app_mute(p),
-            )
-            mute_btn.grid(row=1, column=0, columnspan=2, rowspan=2, padx=(10, 8), pady=(2, 8), sticky="w")
-            self._style_mute_btn(mute_btn, item["muted"])
-
-            slider = ctk.CTkSlider(
-                row,
-                from_=0.0,
-                to=1.0,
-                number_of_steps=100,
-                height=15,
-                fg_color=T.BG_SUNKEN,
-                progress_color=T.ACCENT if not item["muted"] else T.STATUS_IGNORE,
-                button_color=T.TEXT_PRIMARY,
-                button_hover_color=T.ACCENT,
-                button_length=13,
-                command=lambda val, p=proc_name: self._on_app_slider(p, val),
-            )
-            slider.set(item["volume"])
-            slider.grid(row=1, column=2, columnspan=4, padx=(0, 10), pady=(2, 2), sticky="ew")
-
-            meter_canvas = ctk.CTkCanvas(
-                row,
-                height=3,
-                bg=T.METER_BG,
-                highlightthickness=0,
-                bd=0,
-            )
-            meter_canvas.grid(row=2, column=2, columnspan=4, padx=(4, 14), pady=(0, 7), sticky="ew")
-
-            self._bind_wheel_zone(slider, proc_name)
-            self._bind_wheel_zone(pct_lbl, proc_name)
-
-            row_data = {
-                "frame": row,
-                "ctrls": item["ctrls"],
-                "slider": slider,
-                "meter_canvas": meter_canvas,
-                "meter_bar_id": None,
-                "peak": -1.0,
-                "pct_lbl": pct_lbl,
-                "mute_btn": mute_btn,
-                "pin_btn": pin_btn,
-                "live_dot": live_dot,
-                "role_lbl": role_lbl,
-                "muted": item["muted"],
-                "vol": item["volume"],
-                "pct_text": pct_text,
-                "playing": is_playing,
-                "role_short": r_meta["short"],
-                "pin_val": pin_val,
-            }
-            self._app_rows[proc_name] = row_data
-            meter_canvas.bind("<Configure>", lambda e, rd=row_data: self._draw_peak_meter(rd, max(0.0, rd.get("peak", 0.0)), force=True))
-            self._style_pin_btn(pin_btn, pin_val is not None, pin_val)
-            self._draw_peak_meter(row_data, peak, force=True)
-
-        # Re-pack row frames if smart-sort order changed
-        if new_proc_order != self._packed_order:
-            for proc_name in new_proc_order:
-                row_data = self._app_rows.get(proc_name)
-                if row_data:
-                    row_data["frame"].pack_forget()
-            for proc_name in new_proc_order:
-                row_data = self._app_rows.get(proc_name)
-                if row_data:
-                    row_data["frame"].pack(fill="x", pady=3, padx=2)
-            self._packed_order = list(new_proc_order)
-
+        self._row_order = ["__master__"] + (self._packed_order if self._packed_order else new_order)
         if self._selected_idx >= len(self._row_order):
             self._selected_idx = 0
         self._update_selection_highlight()
 
-    def _update_selection_highlight(self):
-        selected_key = self._row_order[self._selected_idx] if self._row_order else None
-        if selected_key == "__master__":
-            if self.master_frame.cget("border_color") != T.ACCENT:
-                self.master_frame.configure(border_width=1, border_color=T.ACCENT)
+    def refresh_sessions(self) -> None:
+        self.worker.request_refresh()
+
+    def _style_master_ui(self) -> None:
+        t = T.get_theme()
+        name = self._master_name
+        if len(name) > 33:
+            name = name[:32] + "…"
+        if self.master_name_lbl.text() != name:
+            self.master_name_lbl.setText(name)
+            self.master_name_lbl.setToolTip(self._master_name)
+        if not self.master_slider.is_dragging():
+            self.master_slider.set_value(self._master_vol, emit=False)
+        self.master_slider.set_muted(self._master_mute)
+        self.master_pct_lbl.setText(f"{int(round(self._master_vol * 100))}%")
+        self.master_pct_lbl.setStyleSheet(
+            f"color: {t.danger if self._master_mute else t.accent}; background: transparent; border: none;"
+        )
+        self.master_mute_btn.set_icon("speaker_muted" if self._master_mute else "speaker")
+        if self._master_mute:
+            self.master_mute_btn.set_state_style(danger=True, fg=t.danger, bg=t.danger_dim, border=t.danger)
         else:
-            if self.master_frame.cget("border_color") != T.BORDER_SUBTLE:
-                self.master_frame.configure(border_width=1, border_color=T.BORDER_SUBTLE)
-        for proc_name in self._active_procs:
-            row = self._app_rows.get(proc_name)
-            if not row:
-                continue
-            if proc_name == selected_key:
-                if row["frame"].cget("border_width") != 1:
-                    row["frame"].configure(border_width=1, border_color=T.ACCENT)
+            self.master_mute_btn.set_state_style(show_border=True, fg=t.text_secondary, bg=t.bg_elevated, border=t.border_subtle)
+
+    # ------------------------------------------------------------------
+    # Status Pill & Quick Control Buttons
+    # ------------------------------------------------------------------
+    def _sync_status_and_controls(self, force: bool = False) -> None:
+        self._update_status_badge()
+        self.update_control_buttons(force=force)
+
+    def _update_status_badge(self) -> None:
+        raw = self.get_status_fn() if self.get_status_fn else "Idle"
+        compact = raw
+        low = (raw or "").lower()
+        if low.startswith("ducking ") and " at " in low:
+            # Shorten "Ducking dopamine at 20%" -> "Ducking · 20%" in compact pill
+            pct = raw.rsplit(" at ", 1)[-1].strip()
+            compact = f"Ducking · {pct}"
+        elif low.startswith("paused "):
+            compact = "Paused"
+        self.status_pill.set_status(compact, max_len=20)
+        self.status_pill.setToolTip(raw if raw != "Idle" else "Watching active audio sessions")
+        with self.config_lock:
+            prof = self.config_ref.get("current_profile", "Default")
+        if self.profile_badge.text() != prof:
+            self.profile_badge.setText(prof)
+
+    def update_control_buttons(self, force: bool = False) -> None:
+        paused = bool(self.is_watchdog_paused_fn()) if self.is_watchdog_paused_fn else False
+        active_trigger, snoozed = ("", set())
+        if self.get_snooze_state_fn:
+            try:
+                active_trigger, snoozed = self.get_snooze_state_fn()
+            except Exception:
+                pass
+        sig = (paused, active_trigger, tuple(sorted(snoozed)), T.get_theme().key)
+        if not force and sig == self._last_ctrl_sig:
+            return
+        self._last_ctrl_sig = sig
+
+        if paused:
+            self.pause_wd_btn.setText("Resume Watchdog")
+            self.pause_wd_btn.setObjectName("warnActiveBtn")
+        else:
+            self.pause_wd_btn.setText("Pause Watchdog")
+            self.pause_wd_btn.setObjectName("secondaryBtn")
+        self.pause_wd_btn.style().unpolish(self.pause_wd_btn)
+        self.pause_wd_btn.style().polish(self.pause_wd_btn)
+
+        if active_trigger:
+            sn = format_app_name(active_trigger)
+            if len(sn) > 12:
+                sn = sn[:11] + "…"
+            self.snooze_btn.setText(f"Snooze {sn}")
+            self.snooze_btn.setObjectName("accentActiveBtn")
+        elif snoozed:
+            self.snooze_btn.setText(f"Clear Snooze ({len(snoozed)})")
+            self.snooze_btn.setObjectName("warnActiveBtn")
+        else:
+            self.snooze_btn.setText("Snooze Trigger")
+            self.snooze_btn.setObjectName("secondaryBtn")
+        self.snooze_btn.style().unpolish(self.snooze_btn)
+        self.snooze_btn.style().polish(self.snooze_btn)
+
+    def _on_click_pause_wd(self) -> None:
+        if self.on_toggle_watchdog_pause_fn:
+            try:
+                self.on_toggle_watchdog_pause_fn("flyout")
+            except Exception:
+                pass
+        self._sync_status_and_controls(force=True)
+
+    def _on_click_snooze(self) -> None:
+        if self.on_snooze_trigger_fn:
+            try:
+                self.on_snooze_trigger_fn("flyout")
+            except Exception:
+                pass
+        self._sync_status_and_controls(force=True)
+
+    def _open_settings(self) -> None:
+        self.hide_flyout(immediate=True)
+        if self.open_settings_fn:
+            self.open_settings_fn()
+
+    # ------------------------------------------------------------------
+    # Audio Actions (instant optimistic UI + coalesced off-thread COM!)
+    # ------------------------------------------------------------------
+    def _on_master_slider(self, val: float) -> None:
+        self._master_vol = val
+        self.master_pct_lbl.setText(f"{int(round(val * 100))}%")
+        self.worker.set_master_volume(val)
+
+    def _toggle_master_mute(self) -> None:
+        self._master_mute = not self._master_mute
+        self._style_master_ui()
+        self.worker.set_master_mute(self._master_mute)
+
+    def _on_app_slider(self, proc_name: str, val: float) -> None:
+        self.worker.set_app_volume(proc_name, val)
+
+    def _toggle_app_mute(self, proc_name: str) -> None:
+        row = self._rows.get(proc_name)
+        if not row:
+            return
+        new_mute = not row._muted
+        row.set_external_state(row._vol, new_mute)
+        self.worker.set_app_mute(proc_name, new_mute)
+
+    def _toggle_pin(self, proc_name: str) -> None:
+        row = self._rows.get(proc_name)
+        if not row:
+            return
+        with self.config_lock:
+            pinned = self.config_ref.setdefault("pinned_start_volumes", {})
+            if proc_name in pinned:
+                del pinned[proc_name]
+                new_val = None
             else:
-                if row["frame"].cget("border_width") != 0:
-                    row["frame"].configure(border_width=0)
+                new_val = round(float(row.slider.value()), 2)
+                pinned[proc_name] = new_val
+        row._pin_val = new_val
+        row._style_pin()
+        self.save_config_fn()
 
-    def _move_selection(self, delta: int):
-        if not self._row_order:
-            return
-        self._selected_idx = (self._selected_idx + delta) % len(self._row_order)
-        self._update_selection_highlight()
-
-    def _adjust_selected_volume(self, delta: float):
-        if not self._row_order:
-            return
-        key = self._row_order[self._selected_idx]
-        if key == "__master__":
-            if not self._master_ctrl:
-                return
-            new_val = max(0.0, min(1.0, round(self.master_slider.get() + delta, 2)))
-            self.master_slider.set(new_val)
-            self._on_master_slider(new_val)
-        else:
-            row = self._app_rows.get(key)
-            if not row:
-                return
-            new_val = max(0.0, min(1.0, round(row["slider"].get() + delta, 2)))
-            row["slider"].set(new_val)
-            self._on_app_slider(key, new_val)
-
-    def _mute_selected(self):
-        if not self._row_order:
-            return
-        key = self._row_order[self._selected_idx]
-        if key == "__master__":
-            self._toggle_master_mute()
-        else:
-            self._toggle_app_mute(key)
-
-    def _pin_selected(self):
-        if not self._row_order:
-            return
-        key = self._row_order[self._selected_idx]
-        if key != "__master__":
-            self._toggle_pin(key)
-
-    def _cycle_selected_role(self):
-        if not self._row_order:
-            return
-        key = self._row_order[self._selected_idx]
-        if key != "__master__":
-            self._cycle_role(key)
-
-    def _cycle_role(self, proc_name: str):
-        """Cycle role: duck -> pause -> ignore -> duck (skips main_source)."""
+    def _cycle_role(self, proc_name: str) -> None:
         cycle = ("duck", "pause", "ignore")
         with self.config_lock:
             curr_name = self.config_ref.get("current_profile", "Default")
@@ -1795,24 +1410,15 @@ class QuickMixerFlyout(ctk.CTkToplevel):
                 return
             app_roles = profile.setdefault("app_roles", {})
             old_role = app_roles.get(proc_name)
-            if old_role in cycle:
-                next_role = cycle[(cycle.index(old_role) + 1) % len(cycle)]
-            else:
-                next_role = "duck"
+            next_role = cycle[(cycle.index(old_role) + 1) % len(cycle)] if old_role in cycle else "duck"
             app_roles[proc_name] = next_role
 
         self.save_config_fn()
-
-        role_label = self._get_role_label(proc_name)
-        r_meta = T.role_style(role_label)
-        row = self._app_rows.get(proc_name)
+        row = self._rows.get(proc_name)
         if row:
-            row["role_short"] = r_meta["short"]
-            row["role_lbl"].configure(
-                text=r_meta["short"],
-                text_color=r_meta["fg"],
-                cursor="hand2",
-            )
+            rl = self._get_role_label(proc_name)
+            row._role_label = rl
+            row.role_chip.set_role(rl)
 
         if self.log_event_fn:
             try:
@@ -1825,207 +1431,85 @@ class QuickMixerFlyout(ctk.CTkToplevel):
             except Exception:
                 pass
 
-    def _style_mute_btn(self, btn, muted: bool):
-        if muted:
-            btn.configure(
-                text="Muted",
-                fg_color=T.DANGER_DIM,
-                hover_color=T.DANGER,
-                text_color=T.DANGER,
-                border_width=1,
-                border_color=T.DANGER,
-            )
-        else:
-            btn.configure(
-                text="Mute",
-                fg_color=T.BG_ELEVATED,
-                hover_color=T.BG_HOVER,
-                text_color=T.TEXT_SECONDARY,
-                border_width=1,
-                border_color=T.BORDER_SUBTLE,
-            )
+    # ------------------------------------------------------------------
+    # Keyboard Navigation
+    # ------------------------------------------------------------------
+    def _update_selection_highlight(self) -> None:
+        sel_key = self._row_order[self._selected_idx] if self._row_order else None
+        self.master_card.set_accent_border(sel_key == "__master__")
+        for proc in self._active_procs:
+            row = self._rows.get(proc)
+            if row:
+                row.set_selected(proc == sel_key)
+                if proc == sel_key:
+                    self.scroll.ensureWidgetVisible(row, 0, 12)
 
-    def _style_pin_btn(self, btn, is_pinned: bool, pinned_val=None):
-        if is_pinned and pinned_val is not None:
-            btn.configure(
-                text=f"PIN {int(round(pinned_val * 100))}%",
-                fg_color=T.ACCENT_DIM,
-                hover_color="#1D4058",
-                text_color=T.ACCENT,
-                border_width=1,
-                border_color=T.ACCENT,
-            )
-        else:
-            btn.configure(
-                text="Pin",
-                fg_color=T.BG_ELEVATED,
-                hover_color=T.BG_HOVER,
-                text_color=T.TEXT_MUTED,
-                border_width=1,
-                border_color=T.BORDER_SUBTLE,
-            )
-
-    def _on_master_slider(self, val):
-        val = max(0.0, min(1.0, float(val)))
-        self._master_vol = val
-        self.master_pct_lbl.configure(text=f"{int(round(val * 100))}%")
-        ctrl = self._ensure_master_ctrl()
-        if ctrl:
-            try:
-                ctrl.SetMasterVolumeLevelScalar(val, None)
-            except Exception:
-                ctrl = self._ensure_master_ctrl(force_refresh=True)
-                if ctrl:
-                    try:
-                        ctrl.SetMasterVolumeLevelScalar(val, None)
-                    except Exception:
-                        pass
-
-    def _toggle_master_mute(self):
-        ctrl = self._ensure_master_ctrl()
-        if not ctrl:
-            return
-        try:
-            new_mute = not bool(ctrl.GetMute())
-            ctrl.SetMute(int(new_mute), None)
-        except Exception:
-            ctrl = self._ensure_master_ctrl(force_refresh=True)
-            if not ctrl:
-                return
-            try:
-                new_mute = not bool(ctrl.GetMute())
-                ctrl.SetMute(int(new_mute), None)
-            except Exception:
-                return
-        self._master_mute = new_mute
-        self._style_mute_btn(self.master_mute_btn, new_mute)
-        self.master_pct_lbl.configure(
-            text_color=T.DANGER if new_mute else T.ACCENT
-        )
-
-    def _bind_wheel_zone(self, widget, target_key: str):
-        """Bind <MouseWheel> exclusively to a slider or percentage label zone."""
-        handler = lambda e, k=target_key: self._on_zone_mousewheel(e, k)
-        targets = [widget]
-        inner_canvas = getattr(widget, "_canvas", None)
-        if inner_canvas is not None:
-            targets.append(inner_canvas)
-        inner_label = getattr(widget, "_label", None)
-        if inner_label is not None:
-            targets.append(inner_label)
-        for t in targets:
-            try:
-                t.bind("<MouseWheel>", handler)
-            except Exception:
-                pass
-
-    def _on_zone_mousewheel(self, event, target_key: str):
-        """Adjust volume on mouse-wheel scroll over slider/% label without scrolling the app list."""
-        delta = getattr(event, "delta", 0)
-        if not delta:
-            return "break"
-        fine = bool(getattr(event, "state", 0) & 0x0001)  # Shift held
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        fine = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         step = 0.01 if fine else self.SCROLL_STEP
-        direction = 1 if delta > 0 else -1
-        delta_vol = direction * step
 
-        if target_key == "__master__":
-            if not self._master_ctrl:
-                return "break"
-            new_val = max(0.0, min(1.0, round(self.master_slider.get() + delta_vol, 2)))
-            self.master_slider.set(new_val)
-            self._on_master_slider(new_val)
+        if key == Qt.Key.Key_Escape:
+            self.hide_flyout()
+        elif key == Qt.Key.Key_Up:
+            if self._row_order:
+                self._selected_idx = (self._selected_idx - 1) % len(self._row_order)
+                self._update_selection_highlight()
+        elif key == Qt.Key.Key_Down:
+            if self._row_order:
+                self._selected_idx = (self._selected_idx + 1) % len(self._row_order)
+                self._update_selection_highlight()
+        elif key == Qt.Key.Key_Home:
+            self._selected_idx = 0
+            self._update_selection_highlight()
+        elif key == Qt.Key.Key_End and self._row_order:
+            self._selected_idx = len(self._row_order) - 1
+            self._update_selection_highlight()
+        elif key == Qt.Key.Key_Left:
+            self._adjust_selected_vol(-step)
+        elif key == Qt.Key.Key_Right:
+            self._adjust_selected_vol(step)
+        elif key == Qt.Key.Key_M:
+            self._mute_selected()
+        elif key == Qt.Key.Key_P:
+            self._pin_selected()
+        elif key == Qt.Key.Key_R:
+            self._role_selected()
         else:
-            row = self._app_rows.get(target_key)
-            if not row:
-                return "break"
-            new_val = max(0.0, min(1.0, round(row["slider"].get() + delta_vol, 2)))
-            row["slider"].set(new_val)
-            self._on_app_slider(target_key, new_val)
-        return "break"
+            super().keyPressEvent(event)
 
-    def _on_app_slider(self, proc_name: str, val):
-        row = self._app_rows.get(proc_name)
-        if not row:
+    def _adjust_selected_vol(self, delta: float) -> None:
+        if not self._row_order:
             return
-        val = max(0.0, min(1.0, float(val)))
-        pct_text = f"{int(round(val * 100))}%"
-        row["vol"] = val
-        row["pct_text"] = pct_text
-        row["pct_lbl"].configure(text=pct_text)
-        self._session_vols[proc_name] = (val, row["muted"])
-        ctrls = row.get("ctrls") or self._ensure_session_ctrls(proc_name)
-        had_error = False
-        for ctrl in ctrls:
-            try:
-                ctrl.SetMasterVolume(val, None)
-            except Exception:
-                had_error = True
-        if had_error:
-            fresh_ctrls = self._ensure_session_ctrls(proc_name, force_refresh=True)
-            row["ctrls"] = fresh_ctrls
-            for ctrl in fresh_ctrls:
-                try:
-                    ctrl.SetMasterVolume(val, None)
-                except Exception:
-                    pass
-        if self.on_manual_main_adjust_fn:
-            with self.config_lock:
-                curr_name = self.config_ref.get("current_profile", "Default")
-                main_source = (
-                    self.config_ref.get("profiles", {})
-                    .get(curr_name, {})
-                    .get("main_source", "")
-                    or ""
-                ).lower()
-            if proc_name == main_source:
-                try:
-                    self.on_manual_main_adjust_fn()
-                except Exception:
-                    pass
+        key = self._row_order[self._selected_idx]
+        if key == "__master__":
+            nv = max(0.0, min(1.0, round(self.master_slider.value() + delta, 2)))
+            self.master_slider.set_value(nv, emit=True)
+        else:
+            row = self._rows.get(key)
+            if row:
+                nv = max(0.0, min(1.0, round(row.slider.value() + delta, 2)))
+                row.slider.set_value(nv, emit=True)
 
-    def _toggle_app_mute(self, proc_name: str):
-        row = self._app_rows.get(proc_name)
-        if not row:
+    def _mute_selected(self) -> None:
+        if not self._row_order:
             return
-        new_mute = not row["muted"]
-        row["muted"] = new_mute
-        self._session_vols[proc_name] = (row["vol"], new_mute)
-        self._style_mute_btn(row["mute_btn"], new_mute)
-        row["pct_lbl"].configure(text_color=T.DANGER if new_mute else T.TEXT_PRIMARY)
-        row["slider"].configure(progress_color=T.STATUS_IGNORE if new_mute else T.ACCENT)
-        ctrls = row.get("ctrls") or self._ensure_session_ctrls(proc_name)
-        had_error = False
-        for ctrl in ctrls:
-            try:
-                ctrl.SetMute(int(new_mute), None)
-            except Exception:
-                had_error = True
-        if had_error:
-            fresh_ctrls = self._ensure_session_ctrls(proc_name, force_refresh=True)
-            row["ctrls"] = fresh_ctrls
-            for ctrl in fresh_ctrls:
-                try:
-                    ctrl.SetMute(int(new_mute), None)
-                except Exception:
-                    pass
+        key = self._row_order[self._selected_idx]
+        if key == "__master__":
+            self._toggle_master_mute()
+        else:
+            self._toggle_app_mute(key)
 
-    def _toggle_pin(self, proc_name: str):
-        row = self._app_rows.get(proc_name)
-        if not row:
+    def _pin_selected(self) -> None:
+        if not self._row_order:
             return
-        with self.config_lock:
-            pinned_vols = self.config_ref.setdefault("pinned_start_volumes", {})
-            if proc_name in pinned_vols:
-                del pinned_vols[proc_name]
-                row["pin_val"] = None
-                is_pinned = False
-                new_val = None
-            else:
-                current_val = round(float(row["slider"].get()), 2)
-                pinned_vols[proc_name] = current_val
-                row["pin_val"] = current_val
-                is_pinned = True
-                new_val = current_val
-        self._style_pin_btn(row["pin_btn"], is_pinned, new_val)
-        self.save_config_fn()
+        key = self._row_order[self._selected_idx]
+        if key != "__master__":
+            self._toggle_pin(key)
+
+    def _role_selected(self) -> None:
+        if not self._row_order:
+            return
+        key = self._row_order[self._selected_idx]
+        if key != "__master__":
+            self._cycle_role(key)

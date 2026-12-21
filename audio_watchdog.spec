@@ -1,17 +1,40 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-
 a = Analysis(
     ['audio_watchdog.py'],
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=['winrt.windows.media.control', 'winrt.windows.foundation', 'winrt.windows.foundation.collections'],
-
+    hiddenimports=[
+        'winrt.windows.media.control',
+        'winrt.windows.foundation',
+        'winrt.windows.foundation.collections',
+        'PySide6.QtCore',
+        'PySide6.QtGui',
+        'PySide6.QtWidgets',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'tkinter',
+        'customtkinter',
+        'pystray',
+        'PySide6.QtQml',
+        'PySide6.QtQuick',
+        'PySide6.QtNetwork',
+        'PySide6.QtSql',
+        'PySide6.QtSvg',
+        'PySide6.QtXml',
+        'PySide6.QtOpenGL',
+        'PySide6.QtOpenGLWidgets',
+        'PySide6.QtPdf',
+        'PySide6.QtTest',
+        'PySide6.QtDBus',
+        'PySide6.QtPrintSupport',
+        'unittest',
+        'pydoc',
+    ],
     noarchive=False,
     optimize=0,
 )
