@@ -667,9 +667,53 @@ def check_and_restore_mic_volumes(force_refresh: bool = False):
                 pass
 
 
+SESSION_ENUM_INTERVAL = 1.0
+_WATCHDOG_SESSIONS_CACHE = []
+_WATCHDOG_LAST_ENUM_TIME = 0.0
+_WATCHDOG_SESSIONS_DIRTY = True
+
+
+def _refresh_watchdog_sessions():
+    """Enumerate CoreAudio sessions once per second and cache COM handles."""
+    cached = []
+    sessions = AudioUtilities.GetAllSessions()
+    with LIVE_CACHE_LOCK:
+        prev_cache = LIVE_SESSIONS_CACHE
+    for session in sessions:
+        try:
+            if not session.Process:
+                continue
+            proc_name = session.Process.name().lower()
+            ctl = session._ctl
+            state = getattr(session, "State", None)
+            if state is None and ctl is not None:
+                state = ctl.GetState()
+            if state == AudioSessionState.Expired.value or state == AudioSessionState.Expired:
+                continue
+            meter = ctl.QueryInterface(IAudioMeterInformation) if ctl is not None else None
+            vol_ctrl = session.SimpleAudioVolume
+            prev_entry = prev_cache.get(proc_name)
+            exe_path = prev_entry.get("exe_path", "") if isinstance(prev_entry, dict) else ""
+            if not exe_path:
+                try:
+                    exe_path = session.Process.exe()
+                except Exception:
+                    exe_path = ""
+            cached.append((proc_name, ctl, meter, vol_ctrl, exe_path))
+        except Exception:
+            continue
+    return cached
+
+
 def get_audio_state(smtc_playing_apps):
     global SEEN_PROCESSES, LIVE_SESSIONS_CACHE
-    sessions = AudioUtilities.GetAllSessions()
+    global _WATCHDOG_SESSIONS_CACHE, _WATCHDOG_LAST_ENUM_TIME, _WATCHDOG_SESSIONS_DIRTY
+
+    now_mono = time.monotonic()
+    if _WATCHDOG_SESSIONS_DIRTY or (now_mono - _WATCHDOG_LAST_ENUM_TIME) >= SESSION_ENUM_INTERVAL:
+        _WATCHDOG_SESSIONS_CACHE = _refresh_watchdog_sessions()
+        _WATCHDOG_LAST_ENUM_TIME = now_mono
+        _WATCHDOG_SESSIONS_DIRTY = False
 
     pause_active = False
     duck_active = False
@@ -682,9 +726,6 @@ def get_audio_state(smtc_playing_apps):
     target_proc_name = ""
     current_live_cache = {}
     current_procs_this_frame = set()
-
-    with LIVE_CACHE_LOCK:
-        prev_cache = LIVE_SESSIONS_CACHE
 
     with CONFIG_LOCK:
         profile = get_profile()
@@ -702,18 +743,13 @@ def get_audio_state(smtc_playing_apps):
     paused_now = is_watchdog_paused()
     main_source_candidates = []
 
-    for session in sessions:
+    for proc_name, ctl, meter, vol_ctrl, exe_path in _WATCHDOG_SESSIONS_CACHE:
         try:
-            if not session.Process:
-                continue
-
-            proc_name = session.Process.name().lower()
             current_procs_this_frame.add(proc_name)
 
-            state = getattr(session, "State", None)
-            if state is None and hasattr(session, "_ctl"):
-                state = session._ctl.GetState()
+            state = ctl.GetState() if ctl is not None else None
             if state == AudioSessionState.Expired.value or state == AudioSessionState.Expired:
+                _WATCHDOG_SESSIONS_DIRTY = True
                 continue
 
             if proc_name != main_source:
@@ -722,11 +758,11 @@ def get_audio_state(smtc_playing_apps):
 
             if (not paused_now) and proc_name != main_source and proc_name not in SEEN_PROCESSES:
                 try:
-                    if session.SimpleAudioVolume:
-                        old_vol = float(session.SimpleAudioVolume.GetMasterVolume())
+                    if vol_ctrl:
+                        old_vol = float(vol_ctrl.GetMasterVolume())
                         if proc_name in pinned_vols:
                             target_start = max(0.0, min(1.0, float(pinned_vols[proc_name])))
-                            session.SimpleAudioVolume.SetMasterVolume(target_start, None)
+                            vol_ctrl.SetMasterVolume(target_start, None)
                             if abs(old_vol - target_start) > 0.01:
                                 log_event(
                                     "AUTO_CAP",
@@ -734,7 +770,7 @@ def get_audio_state(smtc_playing_apps):
                                 )
                         elif proc_name not in ignored_procs:
                             if old_vol > default_cap:
-                                session.SimpleAudioVolume.SetMasterVolume(default_cap, None)
+                                vol_ctrl.SetMasterVolume(default_cap, None)
                                 log_event(
                                     "AUTO_CAP",
                                     f"{proc_name}: {int(round(old_vol * 100))}% -> {int(round(default_cap * 100))}% (default cap)",
@@ -743,12 +779,13 @@ def get_audio_state(smtc_playing_apps):
                     pass
                 SEEN_PROCESSES.add(proc_name)
 
-            meter = session._ctl.QueryInterface(IAudioMeterInformation)
             peak = 0.0
-            try:
-                peak = max(0.0, min(1.0, float(meter.GetPeakValue())))
-            except Exception:
-                peak = 0.0
+            if meter is not None:
+                try:
+                    peak = max(0.0, min(1.0, float(meter.GetPeakValue())))
+                except Exception:
+                    peak = 0.0
+                    _WATCHDOG_SESSIONS_DIRTY = True
 
             is_playing = False
             proc_no_exe = proc_name.replace(".exe", "")
@@ -761,13 +798,6 @@ def get_audio_state(smtc_playing_apps):
 
             existing = current_live_cache.get(proc_name)
             if existing is None:
-                prev_entry = prev_cache.get(proc_name)
-                exe_path = prev_entry.get("exe_path", "") if isinstance(prev_entry, dict) else ""
-                if not exe_path:
-                    try:
-                        exe_path = session.Process.exe()
-                    except Exception:
-                        exe_path = ""
                 current_live_cache[proc_name] = {
                     "is_playing": is_playing,
                     "peak": peak,
@@ -780,7 +810,7 @@ def get_audio_state(smtc_playing_apps):
                     existing["peak"] = peak
 
             if proc_name == main_source:
-                main_source_candidates.append((session, peak, is_playing))
+                main_source_candidates.append((vol_ctrl, peak, is_playing))
             else:
                 if proc_name in snoozed_now:
                     role = "ignore"
@@ -808,20 +838,20 @@ def get_audio_state(smtc_playing_apps):
                         else:
                             target_lowest_vol = global_vol
         except Exception:
-            pass
+            _WATCHDOG_SESSIONS_DIRTY = True
 
     if main_source_candidates:
         playing_candidates = [c for c in main_source_candidates if c[1] > 0.0 or c[2]]
         if playing_candidates:
-            best_session, best_peak, best_playing = max(playing_candidates, key=lambda x: x[1])
-            if best_session.SimpleAudioVolume:
-                target_volume_ctrls.append(best_session.SimpleAudioVolume)
+            best_vol_ctrl, best_peak, best_playing = max(playing_candidates, key=lambda x: x[1])
+            if best_vol_ctrl:
+                target_volume_ctrls.append(best_vol_ctrl)
             if best_playing:
                 target_is_playing = True
         else:
-            for sess, peak, playing in main_source_candidates:
-                if sess.SimpleAudioVolume and sess.SimpleAudioVolume not in target_volume_ctrls:
-                    target_volume_ctrls.append(sess.SimpleAudioVolume)
+            for vc, peak, playing in main_source_candidates:
+                if vc and vc not in target_volume_ctrls:
+                    target_volume_ctrls.append(vc)
         target_proc_name = main_source
 
     SEEN_PROCESSES = SEEN_PROCESSES.intersection(current_procs_this_frame)
