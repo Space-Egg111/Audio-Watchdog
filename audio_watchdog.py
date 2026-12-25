@@ -21,7 +21,14 @@ from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume, IAudioMeterInforma
 from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager
 
 import ui_theme as T
-from audio_worker import AudioBridgeWorker, format_app_name
+from audio_worker import (
+    AudioBridgeWorker,
+    MAX_BOOST_FACTOR,
+    SharedGainState,
+    format_app_name,
+    hw_to_logical,
+    logical_to_hw,
+)
 from mixer_flyout import (
     GlobalHotkeyManager,
     QuickMixerFlyout,
@@ -111,6 +118,7 @@ _qt_app = None
 tray_icon = None
 tray_menu = None
 audio_worker = None
+shared_gain = SharedGainState(1.0)
 mixer_flyout = None
 settings_window = None
 running = True
@@ -315,6 +323,8 @@ CONFIG = {
     "current_profile": "Default",
     "default_start_volume": 0.5,
     "pinned_start_volumes": {},
+    "app_boosts": {},
+    "active_boost_gain": 1.0,
     "ignored_processes": list(DEFAULT_IGNORED_PROCESSES),
     "hide_ignored_in_flyout": False,
     "ui_theme": T.DEFAULT_THEME_KEY,
@@ -393,6 +403,23 @@ def load_config():
                     else:
                         needs_seed_save = True
                     CONFIG["hotkeys"] = merged_hk
+                    raw_boosts = CONFIG.get("app_boosts")
+                    norm_boosts = {}
+                    if isinstance(raw_boosts, dict):
+                        for bk, bv in raw_boosts.items():
+                            try:
+                                fv = max(1.0, min(MAX_BOOST_FACTOR, float(bv)))
+                                if fv > 1.005:
+                                    norm_boosts[str(bk).strip().lower()] = round(fv, 2)
+                            except Exception:
+                                continue
+                    CONFIG["app_boosts"] = norm_boosts
+                    try:
+                        ag = max(1.0, min(MAX_BOOST_FACTOR, float(CONFIG.get("active_boost_gain", 1.0))))
+                    except Exception:
+                        ag = 1.0
+                    CONFIG["active_boost_gain"] = 1.0 if abs(ag - 1.0) < 0.005 else ag
+                    shared_gain.set(CONFIG["active_boost_gain"])
                     get_profile()
         except Exception as e:
             print(f"Error loading config: {e}")
@@ -736,9 +763,11 @@ def get_audio_state(smtc_playing_apps):
         app_vols = dict(profile.get("app_duck_volumes", {}))
         global_vol = profile.get("global_ducking_volume", 0.5)
         pinned_vols = dict(CONFIG.get("pinned_start_volumes", {}))
+        app_boosts = dict(CONFIG.get("app_boosts", {}))
         default_cap = float(CONFIG.get("default_start_volume", 0.5))
         ignored_procs = get_ignored_processes()
 
+    gain = shared_gain.get()
     snoozed_now = get_snoozed_processes()
     paused_now = is_watchdog_paused()
     main_source_candidates = []
@@ -759,21 +788,33 @@ def get_audio_state(smtc_playing_apps):
             if (not paused_now) and proc_name != main_source and proc_name not in SEEN_PROCESSES:
                 try:
                     if vol_ctrl:
-                        old_vol = float(vol_ctrl.GetMasterVolume())
-                        if proc_name in pinned_vols:
-                            target_start = max(0.0, min(1.0, float(pinned_vols[proc_name])))
-                            vol_ctrl.SetMasterVolume(target_start, None)
-                            if abs(old_vol - target_start) > 0.01:
+                        old_hw = float(vol_ctrl.GetMasterVolume())
+                        old_logical = hw_to_logical(old_hw, gain)
+                        boost_cap = float(app_boosts.get(proc_name, 1.0))
+                        if boost_cap > 1.005:
+                            target_hw = logical_to_hw(boost_cap, gain)
+                            vol_ctrl.SetMasterVolume(target_hw, None)
+                            if audio_worker is not None:
+                                audio_worker.request_boost_reapply()
+                            log_event(
+                                "BOOST",
+                                f"{proc_name}: launch boosted to {int(round(boost_cap * 100))}%",
+                            )
+                        elif proc_name in pinned_vols:
+                            target_start = max(0.0, min(MAX_BOOST_FACTOR, float(pinned_vols[proc_name])))
+                            target_hw = logical_to_hw(target_start, gain)
+                            vol_ctrl.SetMasterVolume(target_hw, None)
+                            if abs(old_logical - target_start) > 0.01:
                                 log_event(
                                     "AUTO_CAP",
-                                    f"{proc_name}: {int(round(old_vol * 100))}% -> {int(round(target_start * 100))}% (pinned)",
+                                    f"{proc_name}: {int(round(old_logical * 100))}% -> {int(round(target_start * 100))}% (pinned)",
                                 )
                         elif proc_name not in ignored_procs:
-                            if old_vol > default_cap:
-                                vol_ctrl.SetMasterVolume(default_cap, None)
+                            if old_logical > default_cap:
+                                vol_ctrl.SetMasterVolume(logical_to_hw(default_cap, gain), None)
                                 log_event(
                                     "AUTO_CAP",
-                                    f"{proc_name}: {int(round(old_vol * 100))}% -> {int(round(default_cap * 100))}% (default cap)",
+                                    f"{proc_name}: {int(round(old_logical * 100))}% -> {int(round(default_cap * 100))}% (default cap)",
                                 )
                 except Exception:
                     pass
@@ -845,13 +886,14 @@ def get_audio_state(smtc_playing_apps):
         if playing_candidates:
             best_vol_ctrl, best_peak, best_playing = max(playing_candidates, key=lambda x: x[1])
             if best_vol_ctrl:
+                # Put the active playing session first for reads...
                 target_volume_ctrls.append(best_vol_ctrl)
             if best_playing:
                 target_is_playing = True
-        else:
-            for vc, peak, playing in main_source_candidates:
-                if vc and vc not in target_volume_ctrls:
-                    target_volume_ctrls.append(vc)
+        # ...and include ALL other non-expired sessions so duplicate handles (e.g. Noctis) stay in sync!
+        for vc, peak, playing in main_source_candidates:
+            if vc and vc not in target_volume_ctrls:
+                target_volume_ctrls.append(vc)
         target_proc_name = main_source
 
     SEEN_PROCESSES = SEEN_PROCESSES.intersection(current_procs_this_frame)
@@ -889,6 +931,7 @@ def watchdog_loop():
     active_base_volume = user_normal_volume
     current_volume = user_normal_volume
     last_applied_volume = None
+    last_applied_gain = shared_gain.get()
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -926,6 +969,10 @@ def watchdog_loop():
                     main_source_name = profile.get("main_source", "spotify.exe").lower()
                     grace_period = profile.get("grace_period", 1.0)
                     fade_speed = profile.get("fade_speed", 0.5)
+                    main_boost_cap = max(1.0, float(CONFIG.get("app_boosts", {}).get(main_source_name, 1.0)))
+                gain = shared_gain.get()
+                boost_transitioning = shared_gain.is_transitioning()
+                gain_changed = abs(gain - last_applied_gain) > 0.004
                 main_no_exe = main_source_name.replace(".exe", "")
                 main_smtc_playing = any(main_no_exe in app for app in smtc_apps)
                 main_is_actually_playing = target_is_playing or main_smtc_playing
@@ -956,13 +1003,17 @@ def watchdog_loop():
                             current_volume += (active_base_volume - current_volume) * factor
                         else:
                             current_volume = active_base_volume
-                        if target_volume_ctrls:
+                        if target_volume_ctrls and not boost_transitioning:
+                            hw_write = logical_to_hw(current_volume, gain)
                             for ctrl in target_volume_ctrls:
                                 try:
-                                    ctrl.SetMasterVolume(current_volume, None)
+                                    ctrl.SetMasterVolume(hw_write, None)
                                 except Exception:
                                     pass
                             last_applied_volume = current_volume
+                            last_applied_gain = gain
+                            if audio_worker is not None:
+                                audio_worker.notify_external_app_volume(main_source_name, current_volume)
                         if abs(current_volume - active_base_volume) <= 0.01:
                             is_ducking = False
                             last_duck_audio_time = 0.0
@@ -1001,18 +1052,29 @@ def watchdog_loop():
                     current_duck_state = (now - last_duck_audio_time) < grace_period
 
                 if not current_duck_state and not current_pause_state and not is_paused and not is_ducking:
-                    if target_volume_ctrls:
+                    if target_volume_ctrls and not boost_transitioning:
                         try:
-                            actual_vol = target_volume_ctrls[0].GetMasterVolume()
-                            if actual_vol > 0.01:
-                                if abs(actual_vol - user_normal_volume) > 0.01:
-                                    user_normal_volume = actual_vol
-                                    with CONFIG_LOCK:
-                                        get_profile()["saved_main_volume"] = actual_vol
-                                    save_config_debounced()
+                            if gain_changed:
+                                last_applied_gain = gain
                                 active_base_volume = user_normal_volume
-                                current_volume = actual_vol
-                                last_applied_volume = actual_vol
+                                current_volume = user_normal_volume
+                                last_applied_volume = user_normal_volume
+                            else:
+                                actual_hw = float(target_volume_ctrls[0].GetMasterVolume())
+                                actual_vol = hw_to_logical(actual_hw, gain)
+                                if actual_vol > 0.01:
+                                    if gain > 1.005 and main_boost_cap > 1.005 and actual_hw >= 0.99 and user_normal_volume > gain:
+                                        # Preserve desired logical volume when headroom-limited
+                                        pass
+                                    elif abs(actual_vol - user_normal_volume) > 0.01:
+                                        user_normal_volume = min(main_boost_cap, actual_vol)
+                                        with CONFIG_LOCK:
+                                            get_profile()["saved_main_volume"] = user_normal_volume
+                                        save_config_debounced()
+                                    active_base_volume = user_normal_volume
+                                    current_volume = user_normal_volume
+                                    last_applied_volume = user_normal_volume
+                                    last_applied_gain = gain
                         except Exception:
                             pass
 
@@ -1051,34 +1113,40 @@ def watchdog_loop():
                         f"Trigger: {active_duck_trigger or 'unknown'} (peak {duck_trigger_peak:.2f}) -> target {int(round(target_duck_vol * 100))}%",
                     )
 
-                if in_manual_grace:
+                if boost_transitioning:
+                    # Do not read/write main_source while boost transition mute is active
+                    last_applied_gain = gain
+                elif in_manual_grace:
                     if target_volume_ctrls:
                         try:
-                            actual_vol = float(target_volume_ctrls[0].GetMasterVolume())
+                            actual_hw = float(target_volume_ctrls[0].GetMasterVolume())
+                            actual_vol = hw_to_logical(actual_hw, gain)
                             if is_ducking or current_duck_state:
-                                new_base = min(1.0, actual_vol / target_duck_vol) if target_duck_vol > 0.05 else actual_vol
+                                new_base = min(main_boost_cap, actual_vol / target_duck_vol) if target_duck_vol > 0.05 else actual_vol
                                 active_base_volume = new_base
                                 user_normal_volume = new_base
                                 with CONFIG_LOCK:
                                     get_profile()["saved_main_volume"] = new_base
                                 save_config_debounced()
                             elif actual_vol > 0.01:
-                                user_normal_volume = actual_vol
-                                active_base_volume = actual_vol
+                                user_normal_volume = min(main_boost_cap, actual_vol)
+                                active_base_volume = user_normal_volume
                                 with CONFIG_LOCK:
-                                    get_profile()["saved_main_volume"] = actual_vol
+                                    get_profile()["saved_main_volume"] = user_normal_volume
                                 save_config_debounced()
                             current_volume = actual_vol
                             last_applied_volume = actual_vol
+                            last_applied_gain = gain
                         except Exception:
                             pass
                 else:
                     if target_volume_ctrls and (is_ducking or current_duck_state):
-                        if last_applied_volume is not None:
+                        if last_applied_volume is not None and not gain_changed:
                             try:
-                                actual_vol = target_volume_ctrls[0].GetMasterVolume()
+                                actual_hw = float(target_volume_ctrls[0].GetMasterVolume())
+                                actual_vol = hw_to_logical(actual_hw, gain)
                                 if abs(actual_vol - last_applied_volume) > 0.04:
-                                    new_base = min(1.0, actual_vol / target_duck_vol) if target_duck_vol > 0.05 else actual_vol
+                                    new_base = min(main_boost_cap, actual_vol / target_duck_vol) if target_duck_vol > 0.05 else actual_vol
                                     active_base_volume = new_base
                                     user_normal_volume = new_base
                                     with CONFIG_LOCK:
@@ -1097,22 +1165,30 @@ def watchdog_loop():
                         current_volume = target_vol
 
                     if target_volume_ctrls and (is_ducking or current_duck_state):
+                        hw_write = logical_to_hw(current_volume, gain)
                         for ctrl in target_volume_ctrls:
                             try:
-                                ctrl.SetMasterVolume(current_volume, None)
+                                ctrl.SetMasterVolume(hw_write, None)
                             except Exception:
                                 pass
                         last_applied_volume = current_volume
+                        last_applied_gain = gain
+                        if audio_worker is not None:
+                            audio_worker.notify_external_app_volume(main_source_name, current_volume)
 
                         if not current_duck_state and abs(current_volume - active_base_volume) <= 0.01:
                             is_ducking = False
                             current_volume = active_base_volume
+                            base_hw = logical_to_hw(active_base_volume, gain)
                             for ctrl in target_volume_ctrls:
                                 try:
-                                    ctrl.SetMasterVolume(active_base_volume, None)
+                                    ctrl.SetMasterVolume(base_hw, None)
                                 except Exception:
                                     pass
                             last_applied_volume = active_base_volume
+                            last_applied_gain = gain
+                            if audio_worker is not None:
+                                audio_worker.notify_external_app_volume(main_source_name, active_base_volume)
                             log_event(
                                 "DUCK_END",
                                 f"Trigger: {active_duck_trigger or 'unknown'} cleared -> restored {main_source_name} to {int(round(active_base_volume * 100))}%",
@@ -1325,12 +1401,23 @@ def _on_flyout_refresh_qt():
         mixer_flyout.refresh_sessions()
 
 
+def _on_active_gain_changed(new_gain: float):
+    with CONFIG_LOCK:
+        CONFIG["active_boost_gain"] = 1.0 if abs(new_gain - 1.0) < 0.005 else round(float(new_gain), 4)
+    save_config_debounced()
+
+
+def _on_duck_volume_changed_from_flyout(val: float):
+    if settings_window is not None:
+        settings_window.sync_duck_volume(val)
+
+
 def _exit_app():
     global running
     running = False
-    flush_pending_save()
     if audio_worker is not None:
-        audio_worker.stop()
+        audio_worker.stop(restore_boost=True, timeout=1.5)
+    flush_pending_save()
     if mixer_flyout is not None:
         mixer_flyout.hide_flyout(immediate=True)
     if settings_window is not None:
@@ -1369,6 +1456,9 @@ def main():
         config_ref=CONFIG,
         config_lock=CONFIG_LOCK,
         on_manual_main_adjust_fn=notify_manual_main_adjust,
+        shared_gain=shared_gain,
+        on_active_gain_changed_fn=_on_active_gain_changed,
+        log_event_fn=log_event,
     )
     audio_worker.start()
 
@@ -1384,6 +1474,7 @@ def main():
         log_event_fn=log_event,
         on_role_changed_fn=_emit_settings_refresh,
         on_layout_changed_fn=lambda _m: (settings_window.refresh_appearance_tab() if settings_window else None, _emit_rebuild_menu()),
+        on_duck_volume_changed_fn=_on_duck_volume_changed_from_flyout,
         audio_threshold=AUDIO_THRESHOLD,
         is_watchdog_paused_fn=is_watchdog_paused,
         on_toggle_watchdog_pause_fn=toggle_watchdog_paused,

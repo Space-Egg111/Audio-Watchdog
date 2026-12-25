@@ -385,6 +385,7 @@ class MeterSlider(QWidget):
         self._reset_value = reset_value
         self._muted = False
         self._marker: Optional[float] = None
+        self._boost_threshold: Optional[float] = None
 
         # Peak meter ballistics
         self._peak_target = 0.0
@@ -444,6 +445,25 @@ class MeterSlider(QWidget):
     def set_marker(self, val: Optional[float]) -> None:
         if val != self._marker:
             self._marker = val
+            self.update()
+
+    def set_range(self, min_val: float, max_val: float) -> None:
+        new_min = float(min_val)
+        new_max = float(max_val)
+        if abs(new_min - self._min) > 1e-6 or abs(new_max - self._max) > 1e-6:
+            self._min = new_min
+            self._max = new_max
+            self._value = max(self._min, min(self._max, self._value))
+            self.update()
+
+    def set_accent_override(self, color: Optional[str]) -> None:
+        if color != self._accent_override:
+            self._accent_override = color
+            self.update()
+
+    def set_boost_threshold(self, val: Optional[float]) -> None:
+        if val != self._boost_threshold:
+            self._boost_threshold = val
             self.update()
 
     def set_peak(self, peak: float) -> None:
@@ -610,23 +630,55 @@ class MeterSlider(QWidget):
 
         # 3. Volume fill bar (crisp bottom accent band or full overlay)
         ratio = self._norm(self._value)
+        is_boosted_fill = (
+            self._boost_threshold is not None
+            and not self._muted
+            and self._value > self._boost_threshold + 0.004
+        )
         if ratio > 0.001:
             fw = max(rad * 1.4, tr.width() * ratio)
             fw = min(fw, tr.width())
             fill_rect = QRectF(tr.left(), tr.top(), fw, tr.height())
             accent = QColor(t.meter_muted if self._muted else (self._accent_override or t.accent))
+            boost_col = QColor(t.boost)
             if self._show_meter and self._peak_display > 0.02 and not self._muted:
                 # Let the VU gradient breathe through slightly while keeping volume unmistakable
                 fill_bar = QRectF(tr.left(), tr.bottom() - max(2.5, tr.height() * 0.45), fw, max(2.5, tr.height() * 0.45))
-                soft = QColor(accent)
+                soft = QColor(boost_col if is_boosted_fill else accent)
                 soft.setAlpha(115)
                 p.setBrush(soft)
                 p.drawRoundedRect(fill_rect, rad, rad)
                 p.setBrush(accent)
                 p.drawRoundedRect(fill_bar, rad * 0.6, rad * 0.6)
+                if is_boosted_fill:
+                    thr_x = tr.left() + tr.width() * self._norm(self._boost_threshold)
+                    bw = max(0.0, (tr.left() + fw) - thr_x)
+                    if bw > 0.5:
+                        p.setBrush(boost_col)
+                        p.drawRoundedRect(QRectF(thr_x, fill_bar.top(), bw, fill_bar.height()), rad * 0.5, rad * 0.5)
             else:
                 p.setBrush(accent)
                 p.drawRoundedRect(fill_rect, rad, rad)
+                if is_boosted_fill:
+                    thr_x = tr.left() + tr.width() * self._norm(self._boost_threshold)
+                    bw = max(0.0, (tr.left() + fw) - thr_x)
+                    if bw > 0.5:
+                        p.save()
+                        bclip = QPainterPath()
+                        bclip.addRoundedRect(fill_rect, rad, rad)
+                        p.setClipPath(bclip)
+                        p.setBrush(boost_col)
+                        p.drawRect(QRectF(thr_x, tr.top(), bw, tr.height()))
+                        p.restore()
+
+        # 3b. Unity (100%) tick mark when slider supports boost above 100%
+        if self._boost_threshold is not None and self._max > self._boost_threshold + 0.01:
+            ux = tr.left() + tr.width() * self._norm(self._boost_threshold)
+            uc = QColor(t.boost)
+            uc.setAlpha(185)
+            p.setPen(QPen(uc, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(ux, tr.top() - 2.5), QPointF(ux, tr.bottom() + 2.5))
+            p.setPen(Qt.PenStyle.NoPen)
 
         # 4. Peak-hold tick mark
         if self._show_meter and not self._muted and self._peak_hold > 0.03:
@@ -651,7 +703,11 @@ class MeterSlider(QWidget):
         ty = tr.center().y()
         base_r = 5.5 if t.compact_row else 6.0
         thumb_r = base_r + (1.6 * self._thumb_t)
-        accent_col = QColor(t.meter_muted if self._muted else (self._accent_override or t.accent))
+        accent_col = QColor(
+            t.meter_muted
+            if self._muted
+            else (t.boost if is_boosted_fill else (self._accent_override or t.accent))
+        )
 
         if self._thumb_t > 0.01:
             halo = QColor(accent_col)

@@ -2073,6 +2073,17 @@ class SettingsWindow(QWidget):
             notes.append("Mic Guard disabled")
         self.qc_note_lbl.setText("  ·  ".join(notes))
 
+    def sync_duck_volume(self, val: float) -> None:
+        if self.vol_slider.is_dragging():
+            return
+        self._refreshing = True
+        try:
+            v = max(0.0, min(1.0, float(val)))
+            self.vol_slider.set_value(v, emit=False)
+            self.vol_lbl.setText(f"{int(round(v * 100))}%")
+        finally:
+            self._refreshing = False
+
     def refresh_all(self) -> None:
         self._refreshing = True
         try:

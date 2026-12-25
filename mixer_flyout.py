@@ -30,7 +30,14 @@ from PySide6.QtWidgets import (
 )
 
 import ui_theme as T
-from audio_worker import AudioBridgeWorker, format_app_name, get_cached_exe_qimage
+from audio_worker import (
+    AudioBridgeWorker,
+    MAX_BOOST_FACTOR,
+    format_app_name,
+    format_boost_label,
+    get_cached_exe_qimage,
+    next_boost_preset,
+)
 from ui_widgets import (
     AppBadgeIcon,
     CardFrame,
@@ -354,12 +361,28 @@ class GlobalHotkeyManager:
 
 
 # ---------------------------------------------------------------------------
+# Compact Boost Chip Button (left-click cycles, right-click disables)
+# ---------------------------------------------------------------------------
+class _BoostChipButton(QPushButton):
+    right_clicked = Signal()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton and self.rect().contains(event.position().toPoint()):
+            self.right_clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+# ---------------------------------------------------------------------------
 # Quick Mixer Application Row (Pooled & Reused)
 # ---------------------------------------------------------------------------
 class _MixerAppRow(CardFrame):
     volume_edited = Signal(str, float)
     mute_clicked = Signal(str)
     pin_clicked = Signal(str)
+    boost_clicked = Signal(str)
+    boost_reset_clicked = Signal(str)
     role_clicked = Signal(str)
     drag_state_changed = Signal(bool)
 
@@ -369,6 +392,8 @@ class _MixerAppRow(CardFrame):
         self.display_name = display_name
         self.exe_path = exe_path
         self._vol = 1.0
+        self._boost_cap = 1.0
+        self._active_gain = 1.0
         self._muted = False
         self._playing = False
         self._role_label = "Default"
@@ -392,11 +417,20 @@ class _MixerAppRow(CardFrame):
 
         # App display name
         self.name_lbl = QLabel(display_name)
-        self.name_lbl.setMinimumWidth(50)
+        self.name_lbl.setMinimumWidth(44)
+        self.name_lbl.setToolTip(display_name)
 
         # Role chip
         self.role_chip = RoleChip()
         self.role_chip.clicked.connect(lambda: self.role_clicked.emit(self.proc_name))
+
+        # Boost chip (left-click cycles Off -> 1.5x -> 2x -> 2.5x -> 3x -> Off, right-click resets)
+        self.boost_btn = _BoostChipButton("Boost")
+        self.boost_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.boost_btn.setFixedHeight(19)
+        self.boost_btn.setToolTip("Boost app volume above 100% (B). Click to cycle, right-click to turn off.")
+        self.boost_btn.clicked.connect(lambda: self.boost_clicked.emit(self.proc_name))
+        self.boost_btn.right_clicked.connect(lambda: self.boost_reset_clicked.emit(self.proc_name))
 
         # Pin button (compact chip button so "PIN 50%" is crisp and readable)
         self.pin_btn = QPushButton("Pin")
@@ -405,10 +439,10 @@ class _MixerAppRow(CardFrame):
         self.pin_btn.setToolTip("Pin launch volume (P)")
         self.pin_btn.clicked.connect(lambda: self.pin_clicked.emit(self.proc_name))
 
-        # Percentage readout (monospace/tabular width so zero jitter!)
+        # Percentage readout (monospace/tabular width wide enough for 300%)
         self.pct_lbl = QLabel("100%")
         self.pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.pct_lbl.setFixedWidth(40)
+        self.pct_lbl.setFixedWidth(46)
 
         # Mute icon button
         self.mute_btn = IconButton("speaker", size=24, icon_size=14, tooltip="Mute / Unmute (M)")
@@ -420,11 +454,12 @@ class _MixerAppRow(CardFrame):
         self.slider.drag_started.connect(lambda: self.drag_state_changed.emit(True))
         self.slider.drag_ended.connect(lambda: self.drag_state_changed.emit(False))
 
-        self._top.setSpacing(6)
+        self._top.setSpacing(5)
         self._top.addWidget(self.live_dot)
         self._top.addWidget(self.icon_badge)
         self._top.addWidget(self.name_lbl, 1)
         self._top.addWidget(self.role_chip)
+        self._top.addWidget(self.boost_btn)
         self._top.addWidget(self.pin_btn)
         self._top.addWidget(self.pct_lbl)
 
@@ -440,6 +475,7 @@ class _MixerAppRow(CardFrame):
     def _on_slider_val(self, val: float) -> None:
         self._vol = val
         self._update_pct()
+        self._style_boost()
         self.volume_edited.emit(self.proc_name, val)
 
     def _update_pct(self) -> None:
@@ -447,13 +483,58 @@ class _MixerAppRow(CardFrame):
         txt = f"{int(round(self._vol * 100))}%"
         if self.pct_lbl.text() != txt:
             self.pct_lbl.setText(txt)
-        col = t.danger if self._muted else t.text_primary
+        if self._muted:
+            col = t.danger
+        elif self._vol > 1.005:
+            col = t.boost
+        else:
+            col = t.text_primary
         self.pct_lbl.setStyleSheet(f"color: {col}; background: transparent; border: none;")
 
     def _style_dot(self) -> None:
         t = T.get_theme()
         col = t.status_idle if self._playing else t.border_strong
         self.live_dot.setStyleSheet(f"background-color: {col}; border-radius: 3px; border: none;")
+
+    def _style_boost(self) -> None:
+        t = T.get_theme()
+        if self._boost_cap > 1.005:
+            lbl = format_boost_label(self._boost_cap)
+            limited = (self._vol > self._active_gain + 0.03) and (self._active_gain < self._vol - 0.03)
+            self.boost_btn.setText(lbl)
+            rad = max(3, min(5, t.radius_pill // 2))
+            if limited:
+                fg, bg, border = t.status_duck, t.status_duck_bg, t.status_duck
+                self.boost_btn.setToolTip(
+                    f"Boost target: {int(round(self._vol * 100))}% (ceiling {lbl}) · "
+                    f"Limited by Master headroom to ~{int(round(self._active_gain * 100))}%. "
+                    f"Lower Master Output for more boost."
+                )
+            else:
+                fg, bg, border = t.boost, t.boost_bg, t.boost
+                self.boost_btn.setToolTip(
+                    f"Boost ceiling: {lbl} ({int(round(self._boost_cap * 100))}%) · "
+                    f"Click to cycle (B), right-click to disable."
+                )
+            self.boost_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {bg}; color: {fg}; "
+                f"border: 1px solid {border}; border-radius: {rad}px; "
+                f"padding: 0px 6px; font-size: 9px; font-weight: 700; }}"
+                f"QPushButton:hover {{ background-color: {t.bg_hover}; }}"
+            )
+            self.slider.set_range(0.0, self._boost_cap)
+            self.slider.set_boost_threshold(1.0)
+        else:
+            self.boost_btn.setText("Boost")
+            self.boost_btn.setToolTip("Boost app volume above 100% (B). Click to cycle 1.5×–3×, right-click to turn off.")
+            self.boost_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {t.bg_elevated}; color: {t.text_muted}; "
+                f"border: 1px solid {t.border_subtle}; border-radius: {max(3, min(5, t.radius_pill // 2))}px; "
+                f"padding: 0px 5px; font-size: 9px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background-color: {t.bg_hover}; color: {t.text_primary}; border-color: {t.border_strong}; }}"
+            )
+            self.slider.set_range(0.0, 1.0)
+            self.slider.set_boost_threshold(None)
 
     def _style_pin(self) -> None:
         t = T.get_theme()
@@ -489,6 +570,15 @@ class _MixerAppRow(CardFrame):
         self._selected = selected
         self.set_accent_border(selected)
 
+    def set_boost_state(self, boost_cap: float, active_gain: float, new_vol: Optional[float] = None) -> None:
+        self._boost_cap = max(1.0, min(MAX_BOOST_FACTOR, float(boost_cap)))
+        self._active_gain = max(1.0, float(active_gain))
+        self._style_boost()
+        if new_vol is not None and not self.slider.is_dragging():
+            self._vol = max(0.0, min(self._boost_cap, float(new_vol)))
+            self.slider.set_value(self._vol, emit=False)
+        self._update_pct()
+
     def apply_theme(self) -> None:
         t = T.get_theme()
         self.refresh_style()
@@ -500,6 +590,7 @@ class _MixerAppRow(CardFrame):
         self.slider.setMinimumHeight(t.slider_height + 2)
         self.role_chip.set_role(self._role_label)
         self._style_dot()
+        self._style_boost()
         self._style_pin()
         self._style_mute()
         self._update_pct()
@@ -512,6 +603,8 @@ class _MixerAppRow(CardFrame):
         is_playing: bool,
         role_label: str,
         pin_val: Optional[float],
+        boost_cap: float = 1.0,
+        active_gain: float = 1.0,
     ) -> None:
         if exe_path and exe_path != self.exe_path:
             self.exe_path = exe_path
@@ -519,11 +612,21 @@ class _MixerAppRow(CardFrame):
             if qimg is not None:
                 self.icon_badge.set_qimage(qimg)
 
+        boost_changed = abs(self._boost_cap - boost_cap) > 0.004 or abs(self._active_gain - active_gain) > 0.004
+        if boost_changed:
+            self._boost_cap = max(1.0, min(MAX_BOOST_FACTOR, float(boost_cap)))
+            self._active_gain = max(1.0, float(active_gain))
+            self._style_boost()
+
         if not self.slider.is_dragging():
             if abs(self._vol - vol) > 0.004:
                 self._vol = vol
                 self.slider.set_value(vol, emit=False)
                 self._update_pct()
+                if self._boost_cap > 1.005:
+                    self._style_boost()
+        elif boost_changed:
+            self._update_pct()
 
         if self._muted != muted:
             self._muted = muted
@@ -570,10 +673,10 @@ class _MixerAppRow(CardFrame):
 class QuickMixerFlyout(QWidget):
     """60fps floating Quick Volume Mixer with Compact Card and Full-Height Drawer modes."""
 
-    WIDTH_STANDARD = 396
-    WIDTH_STUDIO = 374
-    COMPACT_MAX_H = 660
-    COMPACT_MIN_H = 230
+    WIDTH_STANDARD = 416
+    WIDTH_STUDIO = 392
+    COMPACT_MAX_H = 680
+    COMPACT_MIN_H = 260
     SCROLL_STEP = 0.05
 
     def __init__(
@@ -588,6 +691,7 @@ class QuickMixerFlyout(QWidget):
         log_event_fn: Optional[Callable[[str, str], None]] = None,
         on_role_changed_fn: Optional[Callable[[], None]] = None,
         on_layout_changed_fn: Optional[Callable[[str], None]] = None,
+        on_duck_volume_changed_fn: Optional[Callable[[float], None]] = None,
         audio_threshold: float = 0.01,
         is_watchdog_paused_fn: Optional[Callable[[], bool]] = None,
         on_toggle_watchdog_pause_fn: Optional[Callable[[str], None]] = None,
@@ -605,6 +709,7 @@ class QuickMixerFlyout(QWidget):
         self.log_event_fn = log_event_fn
         self.on_role_changed_fn = on_role_changed_fn
         self.on_layout_changed_fn = on_layout_changed_fn
+        self.on_duck_volume_changed_fn = on_duck_volume_changed_fn
         self.audio_threshold = audio_threshold
         self.is_watchdog_paused_fn = is_watchdog_paused_fn
         self.on_toggle_watchdog_pause_fn = on_toggle_watchdog_pause_fn
@@ -616,12 +721,15 @@ class QuickMixerFlyout(QWidget):
         self._last_hidden_at = 0.0
         self._layout_mode = self._read_layout_mode()
         self._master_vol = 1.0
+        self._master_hw_vol = 1.0
+        self._active_boost_gain = 1.0
         self._master_mute = False
         self._master_name = "Master Output"
+        self._duck_vol = 0.5
         self._rows: Dict[str, _MixerAppRow] = {}
         self._active_procs: Set[str] = set()
         self._packed_order: List[str] = []
-        self._row_order: List[str] = ["__master__"]
+        self._row_order: List[str] = ["__duck__", "__master__"]
         self._selected_idx = 0
         self._any_dragging = False
         self._last_ctrl_sig = None
@@ -650,6 +758,7 @@ class QuickMixerFlyout(QWidget):
 
         self._build_header()
         self._build_quick_controls()
+        self._build_duck_card()
         self._build_master_card()
         self._build_apps_section()
         self._build_footer()
@@ -660,6 +769,7 @@ class QuickMixerFlyout(QWidget):
         self.worker.master_changed.connect(self._on_master_external)
         self.worker.app_state_changed.connect(self._on_app_external)
         self.worker.icon_ready.connect(self._on_icon_ready)
+        self.worker.boost_state_changed.connect(self._on_boost_state_changed)
 
         # 60fps ballistics timer (ONLY runs while flyout is visible and meters move!)
         self._ballistics_timer = QTimer(self)
@@ -741,6 +851,44 @@ class QuickMixerFlyout(QWidget):
 
         self._main_lay.addLayout(row)
 
+    def _build_duck_card(self) -> None:
+        self.duck_card = CardFrame(elevated=False)
+        lay = QVBoxLayout(self.duck_card)
+        lay.setContentsMargins(12, 8, 12, 7)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.duck_badge = QLabel("DUCK")
+        self.duck_badge.setFixedHeight(19)
+        self.duck_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(self.duck_badge)
+
+        self.duck_title_lbl = QLabel("Duck Level")
+        self.duck_title_lbl.setMinimumWidth(80)
+        top.addWidget(self.duck_title_lbl, 1)
+
+        self.duck_pct_lbl = QLabel("50%")
+        self.duck_pct_lbl.setFixedWidth(44)
+        self.duck_pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.duck_pct_lbl)
+        lay.addLayout(top)
+
+        self.duck_slider = MeterSlider(
+            0.0, 1.0, 0.5,
+            wheel_step=0.05,
+            fine_step=0.01,
+            show_meter=False,
+            accent_override=T.get_theme().status_duck,
+        )
+        self.duck_slider.setMinimumHeight(18)
+        self.duck_slider.value_changed.connect(self._on_duck_slider)
+        self.duck_slider.drag_started.connect(lambda: self._set_dragging(True))
+        self.duck_slider.drag_ended.connect(lambda: self._set_dragging(False))
+        lay.addWidget(self.duck_slider)
+
+        self._main_lay.addWidget(self.duck_card)
+
     def _build_master_card(self) -> None:
         self.master_card = CardFrame(elevated=False)
         lay = QVBoxLayout(self.master_card)
@@ -755,8 +903,14 @@ class QuickMixerFlyout(QWidget):
         top.addWidget(self.out_badge)
 
         self.master_name_lbl = QLabel("Master Output")
-        self.master_name_lbl.setMinimumWidth(80)
+        self.master_name_lbl.setMinimumWidth(70)
         top.addWidget(self.master_name_lbl, 1)
+
+        self.master_boost_lbl = QLabel("")
+        self.master_boost_lbl.setFixedHeight(18)
+        self.master_boost_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.master_boost_lbl.hide()
+        top.addWidget(self.master_boost_lbl)
 
         self.master_pct_lbl = QLabel("100%")
         self.master_pct_lbl.setFixedWidth(44)
@@ -782,9 +936,22 @@ class QuickMixerFlyout(QWidget):
     def _build_apps_section(self) -> None:
         sec = QHBoxLayout()
         sec.setContentsMargins(2, 2, 2, 0)
+        sec.setSpacing(6)
         self.apps_hdr_lbl = QLabel("APPLICATIONS")
         sec.addWidget(self.apps_hdr_lbl)
         sec.addStretch()
+
+        self.cap_unpinned_btn = QPushButton("Cap Unpinned · 50%")
+        self.cap_unpinned_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cap_unpinned_btn.setFixedHeight(20)
+        self.cap_unpinned_btn.clicked.connect(self._reset_unpinned_to_default_cap)
+        sec.addWidget(self.cap_unpinned_btn)
+
+        self._cap_feedback_timer = QTimer(self)
+        self._cap_feedback_timer.setSingleShot(True)
+        self._cap_feedback_timer.setInterval(1400)
+        self._cap_feedback_timer.timeout.connect(self._sync_cap_unpinned_btn)
+
         self.app_count_lbl = QLabel("0 apps")
         sec.addWidget(self.app_count_lbl)
         self._main_lay.addLayout(sec)
@@ -820,7 +987,7 @@ class QuickMixerFlyout(QWidget):
 
         ftr = QHBoxLayout()
         ftr.setContentsMargins(2, 0, 2, 0)
-        self.hints_lbl = QLabel("↑↓ Nav · ←→ Vol · M Mute · P Pin · R Role · Esc")
+        self.hints_lbl = QLabel("↑↓ Nav · ←→ Vol · M Mute · P Pin · B Boost · R Role")
         ftr.addWidget(self.hints_lbl)
         ftr.addStretch()
         self.profile_badge = QLabel("Default")
@@ -882,10 +1049,28 @@ class QuickMixerFlyout(QWidget):
         self.settings_btn.set_state_style(show_border=False, fg=t.text_secondary)
         self.close_btn.set_state_style(show_border=False, fg=t.text_secondary)
 
+        self.duck_card.refresh_style()
+        self.duck_badge.setFont(make_font(9, QFont.Weight.Bold))
+        self.duck_badge.setStyleSheet(
+            f"background-color: {t.status_duck_bg}; color: {t.status_duck}; "
+            f"border-radius: {max(3, min(5, t.radius_pill // 2))}px; padding: 0px 6px; border: none;"
+        )
+        self.duck_title_lbl.setFont(make_font(12, QFont.Weight.DemiBold))
+        self.duck_title_lbl.setStyleSheet(f"color: {t.text_primary}; background: transparent; border: none;")
+        self.duck_pct_lbl.setFont(make_font(12, QFont.Weight.Bold, mono=True))
+        self.duck_pct_lbl.setStyleSheet(f"color: {t.status_duck}; background: transparent; border: none;")
+        self.duck_slider.set_accent_override(t.status_duck)
+        self._sync_duck_ui()
+
         self.master_card.refresh_style()
         self.out_badge.setFont(make_font(9, QFont.Weight.Bold))
         self.out_badge.setStyleSheet(
             f"background-color: {t.accent_dim}; color: {t.accent}; "
+            f"border-radius: {max(3, min(5, t.radius_pill // 2))}px; padding: 0px 6px; border: none;"
+        )
+        self.master_boost_lbl.setFont(make_font(9, QFont.Weight.Bold, mono=True))
+        self.master_boost_lbl.setStyleSheet(
+            f"background-color: {t.boost_bg}; color: {t.boost}; "
             f"border-radius: {max(3, min(5, t.radius_pill // 2))}px; padding: 0px 6px; border: none;"
         )
         self.master_name_lbl.setFont(make_font(12, QFont.Weight.DemiBold))
@@ -897,6 +1082,8 @@ class QuickMixerFlyout(QWidget):
         self.apps_hdr_lbl.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
         self.app_count_lbl.setFont(make_font(10, QFont.Weight.Normal))
         self.app_count_lbl.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
+        self._style_cap_unpinned_btn()
+        self._sync_cap_unpinned_btn()
 
         self.empty_card.refresh_style()
         self.empty_title.setFont(make_font(12, QFont.Weight.DemiBold))
@@ -938,7 +1125,7 @@ class QuickMixerFlyout(QWidget):
         # Compact auto-fit card above taskbar — compute from real widget hints so nothing clips
         margins = self._main_lay.contentsMargins()
         spacing = self._main_lay.spacing()
-        chrome_h = margins.top() + margins.bottom() + spacing * 4 + 28 + 30 + 68 + 18 + 22 + 10
+        chrome_h = margins.top() + margins.bottom() + spacing * 5 + 28 + 30 + 54 + 68 + 18 + 22 + 10
         n_apps = len(self._active_procs)
         if n_apps == 0:
             content_h = max(84, self.empty_card.sizeHint().height()) + 8
@@ -996,6 +1183,7 @@ class QuickMixerFlyout(QWidget):
 
         # Frame 0: instant populate from cached snapshot (0ms, zero COM wait!)
         master_dict, sessions_list = self.worker.get_snapshot()
+        self._sync_duck_ui()
         self._sync_status_and_controls(force=True)
         self._apply_snapshot(master_dict, sessions_list, allow_reorder=True)
 
@@ -1067,7 +1255,8 @@ class QuickMixerFlyout(QWidget):
         if self._any_dragging:
             self._pending_sessions_cache = (master_dict, sessions_list)
             return
-        self._apply_snapshot(master_dict, sessions_list, allow_reorder=True)
+        # Never reorder rows while the flyout is open so buttons don't jump under the cursor
+        self._apply_snapshot(master_dict, sessions_list, allow_reorder=False)
         if self._layout_mode == "compact":
             target = self._compute_geometry()
             if abs(target.height() - self.height()) > 2:
@@ -1127,12 +1316,22 @@ class QuickMixerFlyout(QWidget):
         for row in self._rows.values():
             row.set_icon_if_match(exe_path, qimg)
 
+    def _on_boost_state_changed(self, active_gain: float, hw_master_vol: float) -> None:
+        self._active_boost_gain = max(1.0, float(active_gain))
+        self._master_hw_vol = max(0.0, min(1.0, float(hw_master_vol)))
+        if self._visible:
+            self._style_master_ui()
+            for row in self._rows.values():
+                if row._boost_cap > 1.005:
+                    row._active_gain = self._active_boost_gain
+                    row._style_boost()
+
     def _set_dragging(self, dragging: bool) -> None:
         self._any_dragging = dragging
         if not dragging and self._pending_sessions_cache is not None:
             m, s = self._pending_sessions_cache
             self._pending_sessions_cache = None
-            self._apply_snapshot(m, s, allow_reorder=True)
+            self._apply_snapshot(m, s, allow_reorder=False)
 
     # ------------------------------------------------------------------
     # State Diff & Row Pooling
@@ -1152,11 +1351,61 @@ class QuickMixerFlyout(QWidget):
             return "Ignore"
         return "Default"
 
+    def _sync_duck_ui(self) -> None:
+        with self.config_lock:
+            curr_name = self.config_ref.get("current_profile", "Default")
+            profile = self.config_ref.get("profiles", {}).get(curr_name, {})
+            main_src = (profile.get("main_source") or "").strip()
+            duck_vol = float(profile.get("global_ducking_volume", 0.5))
+            ind_on = bool(profile.get("individual_ducking", False))
+
+        duck_vol = max(0.0, min(1.0, duck_vol))
+        main_label = format_app_name(main_src) if main_src else "Main App"
+        title = f"Duck · {main_label}"
+        if len(title) > 28:
+            title = title[:27] + "…"
+        if self.duck_title_lbl.text() != title:
+            self.duck_title_lbl.setText(title)
+        if ind_on:
+            self.duck_title_lbl.setToolTip(
+                f"Global ducking level for {main_label} (0–100%). Individual per-app ducking is enabled in Settings."
+            )
+        else:
+            self.duck_title_lbl.setToolTip(
+                f"Live ducking volume for {main_label} (0–100%). Adjusts smoothly even while ducking!"
+            )
+
+        if not self.duck_slider.is_dragging():
+            self._duck_vol = duck_vol
+            self.duck_slider.set_value(duck_vol, emit=False)
+            self.duck_pct_lbl.setText(f"{int(round(duck_vol * 100))}%")
+
+    def _on_duck_slider(self, val: float) -> None:
+        val = max(0.0, min(1.0, float(val)))
+        self._duck_vol = val
+        self.duck_pct_lbl.setText(f"{int(round(val * 100))}%")
+        with self.config_lock:
+            curr_name = self.config_ref.get("current_profile", "Default")
+            profile = self.config_ref.setdefault("profiles", {}).setdefault(curr_name, {})
+            profile["global_ducking_volume"] = round(val, 4)
+        self.save_config_fn()
+        if self.on_duck_volume_changed_fn:
+            try:
+                self.on_duck_volume_changed_fn(val)
+            except Exception:
+                pass
+
     def _apply_snapshot(self, master_dict: dict, sessions_list: list, allow_reorder: bool = True) -> None:
+        self._sync_duck_ui()
+        if not self._cap_feedback_timer.isActive():
+            self._sync_cap_unpinned_btn()
+
         # Update master card
         if not self.master_slider.is_dragging():
             self._master_vol = float(master_dict.get("volume", self._master_vol))
             self._master_mute = bool(master_dict.get("muted", self._master_mute))
+        self._master_hw_vol = float(master_dict.get("hw_volume", self._master_vol))
+        self._active_boost_gain = max(1.0, float(master_dict.get("boost_gain", self._active_boost_gain)))
         self._master_name = master_dict.get("name") or "Master Output"
         self._style_master_ui()
 
@@ -1166,6 +1415,7 @@ class QuickMixerFlyout(QWidget):
             main_source = (profile.get("main_source", "") or "").lower()
             app_roles = dict(profile.get("app_roles", {}))
             pinned_vols = dict(self.config_ref.get("pinned_start_volumes", {}))
+            app_boosts = dict(self.config_ref.get("app_boosts", {}))
             hide_ignored = bool(self.config_ref.get("hide_ignored_in_flyout", False))
             hidden_procs = {str(p).strip().lower() for p in self.config_ref.get("ignored_processes", [])} if hide_ignored else set()
 
@@ -1207,7 +1457,7 @@ class QuickMixerFlyout(QWidget):
 
         if not sorted_items:
             self.empty_card.show()
-            self._row_order = ["__master__"]
+            self._row_order = ["__duck__", "__master__"]
             self._packed_order = []
             self._selected_idx = 0
             self._update_selection_highlight()
@@ -1222,6 +1472,7 @@ class QuickMixerFlyout(QWidget):
             live = live_map.get(proc)
             is_play = bool(live.get("is_playing", False)) if isinstance(live, dict) else bool(live)
             pin_val = pinned_vols.get(proc) if proc in pinned_vols else None
+            boost_cap = max(1.0, float(app_boosts.get(proc, item.get("boost_cap", 1.0))))
 
             row = self._rows.get(proc)
             if row is None:
@@ -1229,6 +1480,8 @@ class QuickMixerFlyout(QWidget):
                 row.volume_edited.connect(self._on_app_slider)
                 row.mute_clicked.connect(self._toggle_app_mute)
                 row.pin_clicked.connect(self._toggle_pin)
+                row.boost_clicked.connect(self._cycle_boost)
+                row.boost_reset_clicked.connect(self._reset_boost)
                 row.role_clicked.connect(self._cycle_role)
                 row.drag_state_changed.connect(self._set_dragging)
                 self._rows[proc] = row
@@ -1240,17 +1493,30 @@ class QuickMixerFlyout(QWidget):
                 is_playing=is_play,
                 role_label=role_label,
                 pin_val=pin_val,
+                boost_cap=boost_cap,
+                active_gain=self._active_boost_gain,
             )
             row.show()
 
-        if allow_reorder and new_order != self._packed_order:
-            # Re-insert in exact sorted order before the trailing stretch
-            for idx, proc in enumerate(new_order):
-                row = self._rows[proc]
-                self.apps_lay.insertWidget(idx, row)
-            self._packed_order = list(new_order)
+        if allow_reorder:
+            final_order = list(new_order)
+            if final_order != self._packed_order:
+                for idx, proc in enumerate(final_order):
+                    self.apps_lay.insertWidget(idx, self._rows[proc])
+                self._packed_order = final_order
+        else:
+            # Keep existing rows strictly locked in place; only drop exited & append brand-new apps
+            kept = [p for p in self._packed_order if p in active_procs]
+            kept_set = set(kept)
+            appended = [p for p in new_order if p not in kept_set]
+            final_order = kept + appended
+            if appended:
+                for proc in appended:
+                    idx = final_order.index(proc)
+                    self.apps_lay.insertWidget(idx, self._rows[proc])
+            self._packed_order = final_order
 
-        self._row_order = ["__master__"] + (self._packed_order if self._packed_order else new_order)
+        self._row_order = ["__duck__", "__master__"] + self._packed_order
         if self._selected_idx >= len(self._row_order):
             self._selected_idx = 0
         self._update_selection_highlight()
@@ -1261,10 +1527,25 @@ class QuickMixerFlyout(QWidget):
     def _style_master_ui(self) -> None:
         t = T.get_theme()
         name = self._master_name
-        if len(name) > 33:
-            name = name[:32] + "…"
+        max_len = 24 if self._active_boost_gain > 1.005 else 33
+        if len(name) > max_len:
+            name = name[:max_len - 1] + "…"
         if self.master_name_lbl.text() != name:
             self.master_name_lbl.setText(name)
+        if self._active_boost_gain > 1.005:
+            hw_pct = int(round(self._master_hw_vol * 100))
+            glbl = format_boost_label(self._active_boost_gain)
+            self.master_boost_lbl.setText(f"{glbl} · HW {hw_pct}%")
+            self.master_boost_lbl.setToolTip(
+                f"Smart Headroom Boost active ({glbl}). Base output: {int(round(self._master_vol * 100))}% · "
+                f"Actual Windows/device output: {hw_pct}%."
+            )
+            self.master_boost_lbl.show()
+            self.master_name_lbl.setToolTip(
+                f"{self._master_name}\nBase volume: {int(round(self._master_vol * 100))}% · Hardware output: {hw_pct}% ({glbl} boost)"
+            )
+        else:
+            self.master_boost_lbl.hide()
             self.master_name_lbl.setToolTip(self._master_name)
         if not self.master_slider.is_dragging():
             self.master_slider.set_value(self._master_vol, emit=False)
@@ -1367,6 +1648,10 @@ class QuickMixerFlyout(QWidget):
     def _on_master_slider(self, val: float) -> None:
         self._master_vol = val
         self.master_pct_lbl.setText(f"{int(round(val * 100))}%")
+        if self._active_boost_gain > 1.005:
+            hw_pct = int(round(self._master_hw_vol * 100))
+            glbl = format_boost_label(self._active_boost_gain)
+            self.master_boost_lbl.setText(f"{glbl} · HW {hw_pct}%")
         self.worker.set_master_volume(val)
 
     def _toggle_master_mute(self) -> None:
@@ -1384,6 +1669,122 @@ class QuickMixerFlyout(QWidget):
         new_mute = not row._muted
         row.set_external_state(row._vol, new_mute)
         self.worker.set_app_mute(proc_name, new_mute)
+
+    def _cycle_boost(self, proc_name: str) -> None:
+        row = self._rows.get(proc_name)
+        if not row:
+            return
+        with self.config_lock:
+            boosts = self.config_ref.setdefault("app_boosts", {})
+            cur_cap = float(boosts.get(proc_name, 1.0))
+            next_cap = next_boost_preset(cur_cap)
+            if next_cap <= 1.005:
+                boosts.pop(proc_name, None)
+                target_vol = min(1.0, float(row.slider.value()))
+            else:
+                boosts[proc_name] = next_cap
+                target_vol = next_cap
+        self.save_config_fn()
+        est_gain = max(1.0, min(target_vol, (1.0 / self._master_vol) if self._master_vol > 0.002 else MAX_BOOST_FACTOR))
+        row.set_boost_state(next_cap, est_gain, new_vol=target_vol)
+        self.worker.set_app_boost(proc_name, next_cap, target_volume=target_vol)
+        if self.log_event_fn:
+            try:
+                if next_cap <= 1.005:
+                    self.log_event_fn("BOOST", f"{proc_name}: boost disabled")
+                else:
+                    self.log_event_fn("BOOST", f"{proc_name}: boost set to {int(round(next_cap * 100))}%")
+            except Exception:
+                pass
+
+    def _reset_boost(self, proc_name: str) -> None:
+        row = self._rows.get(proc_name)
+        if not row:
+            return
+        with self.config_lock:
+            boosts = self.config_ref.setdefault("app_boosts", {})
+            if proc_name not in boosts:
+                return
+            boosts.pop(proc_name, None)
+        target_vol = min(1.0, float(row.slider.value()))
+        self.save_config_fn()
+        row.set_boost_state(1.0, self._active_boost_gain, new_vol=target_vol)
+        self.worker.set_app_boost(proc_name, 1.0, target_volume=target_vol)
+        if self.log_event_fn:
+            try:
+                self.log_event_fn("BOOST", f"{proc_name}: boost disabled")
+            except Exception:
+                pass
+
+    def _style_cap_unpinned_btn(self, active: bool = False) -> None:
+        t = T.get_theme()
+        rad = max(3, min(5, t.radius_pill // 2))
+        if active:
+            self.cap_unpinned_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {t.accent_dim}; color: {t.accent}; "
+                f"border: 1px solid {t.accent}; border-radius: {rad}px; "
+                f"padding: 0px 8px; font-size: 9px; font-weight: 700; }}"
+            )
+        else:
+            self.cap_unpinned_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {t.bg_elevated}; color: {t.text_secondary}; "
+                f"border: 1px solid {t.border_subtle}; border-radius: {rad}px; "
+                f"padding: 0px 8px; font-size: 9px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background-color: {t.bg_hover}; color: {t.text_primary}; border-color: {t.border_strong}; }}"
+            )
+
+    def _sync_cap_unpinned_btn(self) -> None:
+        with self.config_lock:
+            default_cap = max(0.0, min(1.0, float(self.config_ref.get("default_start_volume", 0.5))))
+        pct = int(round(default_cap * 100))
+        self._style_cap_unpinned_btn(active=False)
+        self.cap_unpinned_btn.setText(f"Cap Unpinned · {pct}%")
+        self.cap_unpinned_btn.setToolTip(
+            f"Set all unpinned, non-ignored, non-boosted apps (excluding Main Source) "
+            f"to the default cap ({pct}%)."
+        )
+
+    def _reset_unpinned_to_default_cap(self) -> None:
+        with self.config_lock:
+            curr_name = self.config_ref.get("current_profile", "Default")
+            profile = self.config_ref.get("profiles", {}).get(curr_name, {})
+            main_source = (profile.get("main_source", "") or "").lower()
+            default_cap = max(0.0, min(1.0, float(self.config_ref.get("default_start_volume", 0.5))))
+            pinned = {str(k).strip().lower() for k in self.config_ref.get("pinned_start_volumes", {})}
+            ignored = {str(p).strip().lower() for p in self.config_ref.get("ignored_processes", [])}
+            boosted = {
+                str(k).strip().lower()
+                for k, v in self.config_ref.get("app_boosts", {}).items()
+                if float(v) > 1.005
+            }
+
+        changed = []
+        for proc in list(self._active_procs):
+            if proc == main_source or proc in pinned or proc in ignored or proc in boosted:
+                continue
+            row = self._rows.get(proc)
+            if not row or abs(row._vol - default_cap) <= 0.005:
+                continue
+            row.set_external_state(default_cap, row._muted)
+            self.worker.set_app_volume(proc, default_cap)
+            changed.append(proc)
+
+        pct = int(round(default_cap * 100))
+        self._style_cap_unpinned_btn(active=True)
+        if changed:
+            label = "Capped 1 app" if len(changed) == 1 else f"Capped {len(changed)} apps"
+            self.cap_unpinned_btn.setText(label)
+            if self.log_event_fn:
+                try:
+                    self.log_event_fn(
+                        "AUTO_CAP",
+                        f"Reset {len(changed)} unpinned app(s) -> {pct}% (flyout): {', '.join(sorted(changed))}",
+                    )
+                except Exception:
+                    pass
+        else:
+            self.cap_unpinned_btn.setText(f"All at {pct}%")
+        self._cap_feedback_timer.start()
 
     def _toggle_pin(self, proc_name: str) -> None:
         row = self._rows.get(proc_name)
@@ -1436,6 +1837,7 @@ class QuickMixerFlyout(QWidget):
     # ------------------------------------------------------------------
     def _update_selection_highlight(self) -> None:
         sel_key = self._row_order[self._selected_idx] if self._row_order else None
+        self.duck_card.set_accent_border(sel_key == "__duck__")
         self.master_card.set_accent_border(sel_key == "__master__")
         for proc in self._active_procs:
             row = self._rows.get(proc)
@@ -1473,6 +1875,8 @@ class QuickMixerFlyout(QWidget):
             self._mute_selected()
         elif key == Qt.Key.Key_P:
             self._pin_selected()
+        elif key == Qt.Key.Key_B:
+            self._boost_selected()
         elif key == Qt.Key.Key_R:
             self._role_selected()
         else:
@@ -1482,13 +1886,16 @@ class QuickMixerFlyout(QWidget):
         if not self._row_order:
             return
         key = self._row_order[self._selected_idx]
-        if key == "__master__":
+        if key == "__duck__":
+            nv = max(0.0, min(1.0, round(self.duck_slider.value() + delta, 2)))
+            self.duck_slider.set_value(nv, emit=True)
+        elif key == "__master__":
             nv = max(0.0, min(1.0, round(self.master_slider.value() + delta, 2)))
             self.master_slider.set_value(nv, emit=True)
         else:
             row = self._rows.get(key)
             if row:
-                nv = max(0.0, min(1.0, round(row.slider.value() + delta, 2)))
+                nv = max(0.0, min(row._boost_cap, round(row.slider.value() + delta, 2)))
                 row.slider.set_value(nv, emit=True)
 
     def _mute_selected(self) -> None:
@@ -1497,19 +1904,26 @@ class QuickMixerFlyout(QWidget):
         key = self._row_order[self._selected_idx]
         if key == "__master__":
             self._toggle_master_mute()
-        else:
+        elif key != "__duck__":
             self._toggle_app_mute(key)
 
     def _pin_selected(self) -> None:
         if not self._row_order:
             return
         key = self._row_order[self._selected_idx]
-        if key != "__master__":
+        if key not in ("__duck__", "__master__"):
             self._toggle_pin(key)
+
+    def _boost_selected(self) -> None:
+        if not self._row_order:
+            return
+        key = self._row_order[self._selected_idx]
+        if key not in ("__duck__", "__master__"):
+            self._cycle_boost(key)
 
     def _role_selected(self) -> None:
         if not self._row_order:
             return
         key = self._row_order[self._selected_idx]
-        if key != "__master__":
+        if key not in ("__duck__", "__master__"):
             self._cycle_role(key)

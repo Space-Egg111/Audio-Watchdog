@@ -56,6 +56,10 @@ class Theme:
     danger_hover: str
     danger_dim: str
 
+    # Boost (>100% Smart Headroom Boost)
+    boost: str
+    boost_bg: str
+
     # Meters
     meter_bg: str
     meter_low: str
@@ -115,6 +119,8 @@ THEMES: Dict[str, Theme] = {
         danger="#EF4444",
         danger_hover="#DC2626",
         danger_dim="#2E1418",
+        boost="#A78BFA",
+        boost_bg="#22193B",
         meter_bg="#0A0D12",
         meter_low="#38BDF8",
         meter_mid="#22C55E",
@@ -169,6 +175,8 @@ THEMES: Dict[str, Theme] = {
         danger="#FF7A85",
         danger_hover="#E85864",
         danger_dim="#3D2024",
+        boost="#B69CFF",
+        boost_bg="#2E2644",
         meter_bg="#1A1A1A",
         meter_low="#60CDFF",
         meter_mid="#6CCB5F",
@@ -223,6 +231,8 @@ THEMES: Dict[str, Theme] = {
         danger="#EF4444",
         danger_hover="#DC2626",
         danger_dim="#2A1215",
+        boost="#A78BFA",
+        boost_bg="#1E1830",
         meter_bg="#050608",
         meter_low="#10B981",
         meter_mid="#F59E0B",
@@ -323,6 +333,8 @@ def event_color(event_type: str, theme: Theme | None = None) -> Tuple[str, str]:
         return t.status_duck, t.status_duck_bg
     if ev == "AUTO_CAP":
         return (t.accent if t.key != "studio" else "#38BDF8"), (t.accent_dim if t.key != "studio" else "#0E2433")
+    if ev == "BOOST":
+        return t.boost, t.boost_bg
     if ev in ("WATCHDOG_PAUSE", "SNOOZE"):
         return t.status_duck, t.status_duck_bg
     if ev in ("WATCHDOG_RESUME", "UNSNOOZE", "MIC_GUARD"):
