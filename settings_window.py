@@ -746,7 +746,7 @@ class SettingsWindow(QWidget):
         sys_lay.addWidget(sw_st_w)
         w_cap, self.cap_slider, self.cap_lbl = self._make_slider_row(
             "Default New App Start Cap",
-            "Caps loud newly launched apps (never affects your Main Source).",
+            "Caps loud newly launched apps (including your Main Source).",
             0.0, 1.0, self._on_cap_slide, wheel_step=0.05, fine_step=0.01,
         )
         sys_lay.addWidget(w_cap)

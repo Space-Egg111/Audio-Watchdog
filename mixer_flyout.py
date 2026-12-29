@@ -1740,27 +1740,19 @@ class QuickMixerFlyout(QWidget):
         self._style_cap_unpinned_btn(active=False)
         self.cap_unpinned_btn.setText(f"Cap Unpinned · {pct}%")
         self.cap_unpinned_btn.setToolTip(
-            f"Set all unpinned, non-ignored, non-boosted apps (excluding Main Source) "
+            f"Set all unpinned, non-ignored apps "
             f"to the default cap ({pct}%)."
         )
 
     def _reset_unpinned_to_default_cap(self) -> None:
         with self.config_lock:
-            curr_name = self.config_ref.get("current_profile", "Default")
-            profile = self.config_ref.get("profiles", {}).get(curr_name, {})
-            main_source = (profile.get("main_source", "") or "").lower()
             default_cap = max(0.0, min(1.0, float(self.config_ref.get("default_start_volume", 0.5))))
             pinned = {str(k).strip().lower() for k in self.config_ref.get("pinned_start_volumes", {})}
             ignored = {str(p).strip().lower() for p in self.config_ref.get("ignored_processes", [])}
-            boosted = {
-                str(k).strip().lower()
-                for k, v in self.config_ref.get("app_boosts", {}).items()
-                if float(v) > 1.005
-            }
 
         changed = []
         for proc in list(self._active_procs):
-            if proc == main_source or proc in pinned or proc in ignored or proc in boosted:
+            if proc in pinned or proc in ignored:
                 continue
             row = self._rows.get(proc)
             if not row or abs(row._vol - default_cap) <= 0.005:

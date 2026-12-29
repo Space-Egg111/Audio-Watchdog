@@ -763,7 +763,6 @@ def get_audio_state(smtc_playing_apps):
         app_vols = dict(profile.get("app_duck_volumes", {}))
         global_vol = profile.get("global_ducking_volume", 0.5)
         pinned_vols = dict(CONFIG.get("pinned_start_volumes", {}))
-        app_boosts = dict(CONFIG.get("app_boosts", {}))
         default_cap = float(CONFIG.get("default_start_volume", 0.5))
         ignored_procs = get_ignored_processes()
 
@@ -785,22 +784,12 @@ def get_audio_state(smtc_playing_apps):
                 if state != AudioSessionState.Active.value and state != AudioSessionState.Active:
                     continue
 
-            if (not paused_now) and proc_name != main_source and proc_name not in SEEN_PROCESSES:
+            if (not paused_now) and proc_name not in SEEN_PROCESSES:
                 try:
                     if vol_ctrl:
                         old_hw = float(vol_ctrl.GetMasterVolume())
                         old_logical = hw_to_logical(old_hw, gain)
-                        boost_cap = float(app_boosts.get(proc_name, 1.0))
-                        if boost_cap > 1.005:
-                            target_hw = logical_to_hw(boost_cap, gain)
-                            vol_ctrl.SetMasterVolume(target_hw, None)
-                            if audio_worker is not None:
-                                audio_worker.request_boost_reapply()
-                            log_event(
-                                "BOOST",
-                                f"{proc_name}: launch boosted to {int(round(boost_cap * 100))}%",
-                            )
-                        elif proc_name in pinned_vols:
+                        if proc_name in pinned_vols:
                             target_start = max(0.0, min(MAX_BOOST_FACTOR, float(pinned_vols[proc_name])))
                             target_hw = logical_to_hw(target_start, gain)
                             vol_ctrl.SetMasterVolume(target_hw, None)
@@ -812,6 +801,8 @@ def get_audio_state(smtc_playing_apps):
                         elif proc_name not in ignored_procs:
                             if old_logical > default_cap:
                                 vol_ctrl.SetMasterVolume(logical_to_hw(default_cap, gain), None)
+                                if audio_worker is not None:
+                                    audio_worker.request_boost_reapply()
                                 log_event(
                                     "AUTO_CAP",
                                     f"{proc_name}: {int(round(old_logical * 100))}% -> {int(round(default_cap * 100))}% (default cap)",
