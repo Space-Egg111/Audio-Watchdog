@@ -717,6 +717,12 @@ def _refresh_watchdog_sessions():
                 state = ctl.GetState()
             if state == AudioSessionState.Expired.value or state == AudioSessionState.Expired:
                 continue
+            session_id = ""
+            if ctl is not None:
+                try:
+                    session_id = str(ctl.GetSessionInstanceIdentifier() or "")
+                except Exception:
+                    session_id = ""
             meter = ctl.QueryInterface(IAudioMeterInformation) if ctl is not None else None
             vol_ctrl = session.SimpleAudioVolume
             prev_entry = prev_cache.get(proc_name)
@@ -726,7 +732,7 @@ def _refresh_watchdog_sessions():
                     exe_path = session.Process.exe()
                 except Exception:
                     exe_path = ""
-            cached.append((proc_name, ctl, meter, vol_ctrl, exe_path))
+            cached.append((proc_name, ctl, meter, vol_ctrl, exe_path, session_id))
         except Exception:
             continue
     return cached
@@ -771,7 +777,7 @@ def get_audio_state(smtc_playing_apps):
     paused_now = is_watchdog_paused()
     main_source_candidates = []
 
-    for proc_name, ctl, meter, vol_ctrl, exe_path in _WATCHDOG_SESSIONS_CACHE:
+    for proc_name, ctl, meter, vol_ctrl, exe_path, session_id in _WATCHDOG_SESSIONS_CACHE:
         try:
             current_procs_this_frame.add(proc_name)
 
@@ -842,7 +848,7 @@ def get_audio_state(smtc_playing_apps):
                     existing["peak"] = peak
 
             if proc_name == main_source:
-                main_source_candidates.append((vol_ctrl, peak, is_playing))
+                main_source_candidates.append((vol_ctrl, peak, is_playing, session_id))
             else:
                 if proc_name in snoozed_now:
                     role = "ignore"
@@ -872,19 +878,22 @@ def get_audio_state(smtc_playing_apps):
         except Exception:
             _WATCHDOG_SESSIONS_DIRTY = True
 
+    target_volume_session_ids = []
     if main_source_candidates:
         playing_candidates = [c for c in main_source_candidates if c[1] > 0.0 or c[2]]
         if playing_candidates:
-            best_vol_ctrl, best_peak, best_playing = max(playing_candidates, key=lambda x: x[1])
+            best_vol_ctrl, best_peak, best_playing, best_sid = max(playing_candidates, key=lambda x: x[1])
             if best_vol_ctrl:
                 # Put the active playing session first for reads...
                 target_volume_ctrls.append(best_vol_ctrl)
+                target_volume_session_ids.append(best_sid)
             if best_playing:
                 target_is_playing = True
         # ...and include ALL other non-expired sessions so duplicate handles (e.g. Noctis) stay in sync!
-        for vc, peak, playing in main_source_candidates:
+        for vc, peak, playing, sid in main_source_candidates:
             if vc and vc not in target_volume_ctrls:
                 target_volume_ctrls.append(vc)
+                target_volume_session_ids.append(sid)
         target_proc_name = main_source
 
     SEEN_PROCESSES = SEEN_PROCESSES.intersection(current_procs_this_frame)
@@ -897,6 +906,7 @@ def get_audio_state(smtc_playing_apps):
         duck_active,
         target_lowest_vol,
         target_volume_ctrls,
+        target_volume_session_ids,
         target_is_playing,
         target_proc_name,
         pause_trigger_proc,
@@ -914,6 +924,8 @@ def watchdog_loop():
     was_playing_before_pause = False
     is_paused = False
     is_ducking = False
+    manual_override_duck = False
+    seen_main_session_ids = set()
     last_pause_audio_time = 0.0
     last_duck_audio_time = 0.0
     active_pause_trigger = ""
@@ -948,6 +960,7 @@ def watchdog_loop():
                     duck_active_now,
                     target_duck_vol,
                     target_volume_ctrls,
+                    target_volume_session_ids,
                     target_is_playing,
                     target_proc_name,
                     pause_trigger_proc,
@@ -1042,6 +1055,23 @@ def watchdog_loop():
                 else:
                     current_duck_state = (now - last_duck_audio_time) < grace_period
 
+                # If a duplicate CoreAudio session appears for the already-running main app,
+                # sync it to the current watchdog volume instead of letting Windows' default 100%
+                # overwrite user_normal_volume / saved_main_volume.
+                current_main_sids = {sid for sid in target_volume_session_ids if sid}
+                if seen_main_session_ids and current_main_sids and not boost_transitioning and not in_manual_grace:
+                    new_sids = current_main_sids - seen_main_session_ids
+                    if new_sids:
+                        sync_vol = current_volume if (is_ducking or current_duck_state) else user_normal_volume
+                        sync_hw = logical_to_hw(sync_vol, gain)
+                        for ctrl, sid in zip(target_volume_ctrls, target_volume_session_ids):
+                            if sid in new_sids:
+                                try:
+                                    ctrl.SetMasterVolume(sync_hw, None)
+                                except Exception:
+                                    pass
+                seen_main_session_ids = current_main_sids
+
                 if not current_duck_state and not current_pause_state and not is_paused and not is_ducking:
                     if target_volume_ctrls and not boost_transitioning:
                         try:
@@ -1096,6 +1126,7 @@ def watchdog_loop():
 
                 if current_duck_state and not is_ducking:
                     is_ducking = True
+                    manual_override_duck = False
                     active_base_volume = user_normal_volume
                     current_volume = active_base_volume
                     last_applied_volume = active_base_volume
@@ -1112,19 +1143,15 @@ def watchdog_loop():
                         try:
                             actual_hw = float(target_volume_ctrls[0].GetMasterVolume())
                             actual_vol = hw_to_logical(actual_hw, gain)
-                            if is_ducking or current_duck_state:
-                                new_base = min(main_boost_cap, actual_vol / target_duck_vol) if target_duck_vol > 0.05 else actual_vol
-                                active_base_volume = new_base
+                            if actual_vol > 0.01:
+                                new_base = min(main_boost_cap, actual_vol)
                                 user_normal_volume = new_base
+                                active_base_volume = new_base
                                 with CONFIG_LOCK:
                                     get_profile()["saved_main_volume"] = new_base
                                 save_config_debounced()
-                            elif actual_vol > 0.01:
-                                user_normal_volume = min(main_boost_cap, actual_vol)
-                                active_base_volume = user_normal_volume
-                                with CONFIG_LOCK:
-                                    get_profile()["saved_main_volume"] = user_normal_volume
-                                save_config_debounced()
+                            if is_ducking or current_duck_state:
+                                manual_override_duck = True
                             current_volume = actual_vol
                             last_applied_volume = actual_vol
                             last_applied_gain = gain
@@ -1137,18 +1164,27 @@ def watchdog_loop():
                                 actual_hw = float(target_volume_ctrls[0].GetMasterVolume())
                                 actual_vol = hw_to_logical(actual_hw, gain)
                                 if abs(actual_vol - last_applied_volume) > 0.04:
-                                    new_base = min(main_boost_cap, actual_vol / target_duck_vol) if target_duck_vol > 0.05 else actual_vol
-                                    active_base_volume = new_base
-                                    user_normal_volume = new_base
-                                    with CONFIG_LOCK:
-                                        get_profile()["saved_main_volume"] = new_base
-                                    save_config_debounced()
+                                    if actual_vol > 0.01:
+                                        new_base = min(main_boost_cap, actual_vol)
+                                        active_base_volume = new_base
+                                        user_normal_volume = new_base
+                                        with CONFIG_LOCK:
+                                            get_profile()["saved_main_volume"] = new_base
+                                        save_config_debounced()
+                                    if current_duck_state:
+                                        manual_override_duck = True
                                     current_volume = actual_vol
                                     last_applied_volume = actual_vol
                             except Exception:
                                 pass
 
-                    target_vol = (active_base_volume * target_duck_vol) if current_duck_state else active_base_volume
+                    if not current_duck_state:
+                        manual_override_duck = False
+
+                    if manual_override_duck and current_duck_state:
+                        target_vol = active_base_volume
+                    else:
+                        target_vol = (active_base_volume * target_duck_vol) if current_duck_state else active_base_volume
                     factor = 0.05 + (fade_speed * 0.95)
                     if abs(current_volume - target_vol) > 0.01:
                         current_volume += (target_vol - current_volume) * factor
@@ -1169,6 +1205,7 @@ def watchdog_loop():
 
                         if not current_duck_state and abs(current_volume - active_base_volume) <= 0.01:
                             is_ducking = False
+                            manual_override_duck = False
                             current_volume = active_base_volume
                             base_hw = logical_to_hw(active_base_volume, gain)
                             for ctrl in target_volume_ctrls:
